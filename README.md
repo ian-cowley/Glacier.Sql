@@ -3,11 +3,12 @@
 # Glacier.Sql
 
 [![CI](https://github.com/ian-cowley/Glacier.Sql/actions/workflows/dotnet.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Sql/actions/workflows/dotnet.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)
 ![NativeAOT](https://img.shields.io/badge/NativeAOT-Compatible-brightgreen.svg)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Sql` is an embedded transactional T-SQL query engine for .NET 10 backed by `Glacier.Polaris` columnar DataFrames and Apache Arrow IPC files. It parses SQL into an abstract syntax tree, compiles queries into vectorized `LazyFrame` pipelines, and protects mutations with a CRC32-verified Write-Ahead Log (`glacier.wal`), async reader-writer table locks, views, triggers, and a stdio MCP server host (`Glacier.Sql.Host`).
+`Glacier.Sql` is an embedded transactional T-SQL query engine for .NET 10+ backed by `Glacier.Polaris` columnar DataFrames and Apache Arrow IPC files. It parses SQL into an abstract syntax tree, compiles queries into vectorized `LazyFrame` pipelines, and protects mutations with a CRC32-verified Write-Ahead Log (`glacier.wal`), async reader-writer table locks, views, triggers, and a stdio MCP server host (`Glacier.Sql.Host`).
 
 ---
 
