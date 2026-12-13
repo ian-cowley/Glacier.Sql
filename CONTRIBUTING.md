@@ -14,7 +14,7 @@ We welcome contributions from the community! Whether you are fixing bugs, improv
    git checkout -b feature/my-amazing-feature
    ```
 4. **Make and Test Changes**:
-   - Ensure all code is cleanly formatted.
+   - Make sure all code is cleanly formatted.
    - Run the automated test suite before submitting:
      ```bash
      dotnet test
@@ -26,6 +26,6 @@ We welcome contributions from the community! Whether you are fixing bugs, improv
 
 ## Development Guidelines
 
-- **Nullability**: Leverage C# 10 nullable reference types (`#nullable enable`).
+- **Nullability**: Use C# nullable reference types (`#nullable enable`).
 - **Docstrings**: Maintain xml docstrings on public-facing APIs.
 - **Verification**: Include unit tests validating any newly added SQL keywords, parser AST extensions, or engine handlers in `tests/Glacier.Sql.Tests/SqlEngineTests.cs`.
