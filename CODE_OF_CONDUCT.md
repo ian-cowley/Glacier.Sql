@@ -32,4 +32,4 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Contact
 
-Report issues to the maintainers at: info@glacierdb.org. All complaints will be reviewed and investigated promptly and fairly.
+Report issues to the maintainers via GitHub private reporting or repository issues. All complaints will be reviewed and investigated promptly and fairly.
