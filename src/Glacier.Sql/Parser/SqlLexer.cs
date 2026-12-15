@@ -11,16 +11,17 @@ namespace Glacier.Sql.Parser
         Select, From, Join, Inner, Left, Right, Full, Outer, Cross, On, Where, Group, By, Having, Order, Asc, Desc, Top, As, And, Or, Not, Is, Null, Create, Table, Drop, Insert, Into, Values, Update, Set, Delete, Begin, Transaction, Commit, Rollback,
         Trigger, After, Instead, Of,
         Alter, Add, Column, View, Unique, Check, Primary, Key, In, Exists, Constraint,
+        With, Union, Intersect, Except, All, Over, Partition, Case, When, Then, Else, End, Cast, TryCast, Distinct, Between, Like, Limit,
 
         // Data Types
-        Int, Float, Varchar, Bit, Datetime,
+        Int, BigInt, Float, Varchar, Bit, Datetime,
 
-        // Identifiers & Literals
-        Identifier, StringLiteral, NumberLiteral, BooleanLiteral,
+        // Identifiers, Parameters & Literals
+        Identifier, StringLiteral, NumberLiteral, BooleanLiteral, Parameter, PositionalParameter,
 
         // Symbols & Operators
         Equal, NotEqual, GreaterThan, LessThan, GreaterOrEqual, LessOrEqual,
-        Plus, Minus, Multiply, Divide,
+        Plus, Minus, Multiply, Divide, Modulo,
         OpenParenthesis, CloseParenthesis, Comma, Dot, Star, Semicolon,
 
         // Special
@@ -117,10 +118,30 @@ namespace Glacier.Sql.Parser
             Insert("IN", TokenType.In);
             Insert("EXISTS", TokenType.Exists);
             Insert("CONSTRAINT", TokenType.Constraint);
+            Insert("WITH", TokenType.With);
+            Insert("UNION", TokenType.Union);
+            Insert("INTERSECT", TokenType.Intersect);
+            Insert("EXCEPT", TokenType.Except);
+            Insert("ALL", TokenType.All);
+            Insert("OVER", TokenType.Over);
+            Insert("PARTITION", TokenType.Partition);
+            Insert("CASE", TokenType.Case);
+            Insert("WHEN", TokenType.When);
+            Insert("THEN", TokenType.Then);
+            Insert("ELSE", TokenType.Else);
+            Insert("END", TokenType.End);
+            Insert("CAST", TokenType.Cast);
+            Insert("TRY_CAST", TokenType.TryCast);
+            Insert("DISTINCT", TokenType.Distinct);
+            Insert("BETWEEN", TokenType.Between);
+            Insert("LIKE", TokenType.Like);
+            Insert("LIMIT", TokenType.Limit);
 
             // Types
             Insert("INT", TokenType.Int);
             Insert("INTEGER", TokenType.Int);
+            Insert("BIGINT", TokenType.BigInt);
+            Insert("INT64", TokenType.BigInt);
             Insert("FLOAT", TokenType.Float);
             Insert("REAL", TokenType.Float);
             Insert("DOUBLE", TokenType.Float);
@@ -192,13 +213,20 @@ namespace Glacier.Sql.Parser
         }
 
         private readonly string _input;
+        private readonly bool _allowParameters;
         private int _position;
         private int _line = 1;
         private int _column = 1;
 
         public SqlLexer(string input)
+            : this(input, allowParameters: false)
+        {
+        }
+
+        public SqlLexer(string input, bool allowParameters)
         {
             _input = input ?? "";
+            _allowParameters = allowParameters;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -345,6 +373,40 @@ namespace Glacier.Sql.Parser
                 return new Token(TokenType.NumberLiteral, _input.Substring(start, _position - start), startLine, startColumn);
             }
 
+            // Parameters (@name or $name) when enabled
+            if (_allowParameters && (c == '@' || c == '$'))
+            {
+                char next = PeekAhead(1);
+                if (char.IsLetter(next) || next == '_')
+                {
+                    int start = _position;
+                    ReadChar(); // '@' or '$'
+                    ReadChar(); // first char
+                    while (_position < inputSpan.Length)
+                    {
+                        char nc = inputSpan[_position];
+                        if (char.IsLetterOrDigit(nc) || nc == '_')
+                        {
+                            ReadChar();
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    return new Token(TokenType.Parameter, _input.Substring(start, _position - start), startLine, startColumn);
+                }
+                ReadChar();
+                return new Token(TokenType.Invalid, c.ToString(), startLine, startColumn);
+            }
+
+            // Positional parameter (?) when enabled
+            if (_allowParameters && c == '?')
+            {
+                ReadChar();
+                return new Token(TokenType.PositionalParameter, "?", startLine, startColumn);
+            }
+
             // Identifiers / Keywords
             if (char.IsLetter(c) || c == '_')
             {
@@ -420,6 +482,7 @@ namespace Glacier.Sql.Parser
                 case '-': return new Token(TokenType.Minus, "-", startLine, startColumn);
                 case '*': return new Token(TokenType.Star, "*", startLine, startColumn);
                 case '/': return new Token(TokenType.Divide, "/", startLine, startColumn);
+                case '%': return new Token(TokenType.Modulo, "%", startLine, startColumn);
                 case '(': return new Token(TokenType.OpenParenthesis, "(", startLine, startColumn);
                 case ')': return new Token(TokenType.CloseParenthesis, ")", startLine, startColumn);
                 case ',': return new Token(TokenType.Comma, ",", startLine, startColumn);

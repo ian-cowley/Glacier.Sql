@@ -4,7 +4,7 @@ This manual covers both the embedded C# engine API (`Glacier.Sql`) and the suppo
 
 ---
 
-## 1. Embedded C# API (`CatalogManager`, `SqlEngine`, `Diagnostics`)
+## 1. Embedded C# API (`CatalogManager`, `SqlEngine`, `PreparedSqlStatement`, `Diagnostics`)
 
 ```csharp
 using Glacier.Sql.Catalog;
@@ -15,7 +15,11 @@ GlacierSqlDiagnostics.SetLogger(new ConsoleGlacierLogger(LogLevel.Warning));
 
 using var catalog = new CatalogManager("./database_dir");
 var engine = new SqlEngine(catalog);
-var ctx = new ExecutionContext(catalog);
+var ctx = new ExecutionContext(catalog)
+{
+    MaxRecursionDepth = 100,
+    AllowExternalFileQueries = true
+};
 
 ExecuteResult res = await engine.ExecuteAsync("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES;", ctx);
 if (!res.Success)
@@ -23,13 +27,18 @@ if (!res.Success)
     Console.Error.WriteLine(res.Message);
 }
 
+// Prepared & parameterized execution
+PreparedSqlStatement stmt = engine.Prepare("SELECT * FROM customers WHERE age >= @minAge");
+ExecuteResult filtered = await stmt.ExecuteAsync(ctx, new Dictionary<string, object?> { ["minAge"] = 25 });
+
 await engine.CheckpointAsync(); // or catalog.Checkpoint()
 ```
 
 Key types:
 
 - `CatalogManager(string dataDirectory)` — Loads `catalog.json`, validates/replays `glacier.wal`, manages `TableBufferPool`, views, triggers, and per-table `AsyncReaderWriterLock` instances.
-- `SqlEngine` — Parses scripts with `SqlLexer` and `TSqlParser`, executes multi-statement scripts (`ExecuteAsync`) or single statements (`ExecuteStatementAsync`), manages `SqlTransaction` state, and fires triggers.
+- `SqlEngine` — Parses scripts with `SqlLexer` and `TSqlParser`, executes statements (`ExecuteAsync`), binds named/positional parameters (`ExecuteAsync(sql, ctx, parameters)`), prepares reusable plans (`Prepare(sql)`), manages `SqlTransaction` state, and fires triggers.
+- `ExecutionContext` — Holds `Catalog`, `ActiveTransaction`, `Triggers`, `MaxRecursionDepth` (default `100`), `AllowExternalFileQueries` (default `true`), and optional `ExternalFileBaseDirectory`.
 - `ExecuteResult` — Exposes `Success`, `Message`, `DataFrame?`, and `AffectedRows`.
 - `GlacierSqlDiagnostics` — Optional pluggable logger (`NullGlacierLogger`, `ConsoleGlacierLogger`, `DelegateGlacierLogger`). Logging is off by default (`NullGlacierLogger`).
 
@@ -40,8 +49,9 @@ Key types:
 | SQL Type | Polaris Underlay | Description | Example Literal |
 | :--- | :--- | :--- | :--- |
 | `INT` | `Int32Series` | 32-bit signed integer | `123` |
+| `BIGINT` | `Int64Series` | 64-bit signed integer | `9000000000` |
 | `FLOAT` | `Float64Series` | 64-bit floating-point number | `123.45` |
-| `BIT` | `BooleanSeries` | Boolean value | `1`, `0` |
+| `BIT` | `BooleanSeries` | Boolean value | `1`, `0`, `TRUE`, `FALSE` |
 | `VARCHAR` | `Utf8StringSeries` | UTF-8 text string | `'Hello World'` |
 | `DATETIME` | `TimeSeries` | Unix epoch timestamp (`Int64` ms) | `'2026-05-26'` |
 
@@ -73,8 +83,6 @@ ALTER TABLE customers DROP COLUMN loyalty_points;
 DROP TABLE customers;
 ```
 
-`ALTER TABLE` rewrites the table schema and underlying Arrow IPC storage cleanly inside the active transaction scope.
-
 ---
 
 ## 4. Data Manipulation Language (DML)
@@ -88,113 +96,136 @@ INSERT INTO customers VALUES
 -- Explicit column INSERT (remaining columns initialized to NULL)
 INSERT INTO customers (customer_id, name) VALUES (3, 'Bob');
 
--- INSERT ... SELECT
+-- INSERT ... SELECT (including WITH CTEs)
 INSERT INTO customer_archive SELECT * FROM customers WHERE age > 65;
 
--- UPDATE & DELETE
-UPDATE customers SET age = age + 1, email = 'updated_' + email WHERE customer_id = 1;
-DELETE FROM customers WHERE age < 18;
+-- UPDATE & DELETE (supports CASE, LIKE, BETWEEN, CAST)
+UPDATE customers
+SET age = age + 1,
+    email = COALESCE(email, 'missing@example.com')
+WHERE customer_id = 1;
+
+DELETE FROM customers WHERE email LIKE '%@spam.example';
 ```
 
 ---
 
-## 5. Queries (`SELECT`, Joins, Aggregations, Sorting)
+## 5. Queries (`SELECT`, Joins, CTEs, Set Operations, Pagination)
 
 ```sql
-SELECT [TOP n] projection_list
-FROM table_source
-[INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER] | CROSS JOIN join_source [ON join_condition]]
+[WITH [RECURSIVE] cte_name [(col_list)] AS (cte_query) [, ...]]
+SELECT [DISTINCT] [TOP n] projection_list
+FROM table_or_subquery_or_file
+[INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER] | CROSS JOIN target [ON join_condition]]
 [WHERE filter_condition]
 [GROUP BY group_columns]
 [HAVING having_condition]
+[UNION [ALL] | INTERSECT | EXCEPT ...]
 [ORDER BY sort_expression [ASC | DESC]]
+[OFFSET n ROWS [FETCH NEXT m ROWS ONLY]]
+[LIMIT n [OFFSET m]]
+[OPTION (MAXRECURSION n)]
 ```
 
-- **Aggregations:** `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`. `SUM`/`AVG`/`MIN`/`MAX` ignore `NULL`; `COUNT(*)` counts all rows.
-- **Joins:** `INNER`, `LEFT`, `RIGHT`, `FULL`, and `CROSS JOIN`. When `ON t1.id = t2.cust_id` uses different column names, `QueryPlanner` automatically aligns right-side join keys before calling `LazyFrame.Join`.
-
----
-
-## 6. SQL Views
-
-Views store named SQL definitions in the catalog and expand inline during `QueryPlanner` compilation:
+### Common Table Expressions (CTEs & Recursive CTEs)
 
 ```sql
-CREATE VIEW active_customers AS
-SELECT customer_id, name, email
-FROM customers
-WHERE age >= 18;
-
-SELECT * FROM active_customers WHERE name = 'Alice';
-
-DROP VIEW active_customers;
+WITH RECURSIVE org_tree (id, name, depth) AS (
+    SELECT id, name, 0 FROM org WHERE manager_id IS NULL
+    UNION ALL
+    SELECT o.id, o.name, t.depth + 1
+    FROM org o
+    INNER JOIN org_tree t ON o.manager_id = t.id
+)
+SELECT id, name, depth FROM org_tree ORDER BY depth ASC OPTION (MAXRECURSION 50);
 ```
 
----
+### Window Functions
 
-## 7. Subqueries (`Scalar`, `IN`, `EXISTS`)
-
-- **Scalar subqueries:** Evaluated up front and folded into `Expr.Lit(...)` in the outer filter:
-  ```sql
-  SELECT name FROM customers WHERE age = (SELECT MAX(age) FROM customers);
-  ```
-- **List membership (`IN` / `NOT IN`):** Compiles to vectorized hash-set membership (`IsIn`) with SQL 3-valued `NULL` semantics (`NOT IN` yields empty when the subquery or literal set contains `NULL`):
-  ```sql
-  SELECT name FROM customers
-  WHERE customer_id IN (SELECT customer_id FROM orders WHERE amount > 100);
-  ```
-- **Existential qualifiers (`EXISTS` / `NOT EXISTS`):** Supports single- and multi-column correlations plus boolean combinations:
-  ```sql
-  SELECT val FROM t_a
-  WHERE EXISTS (SELECT * FROM t_b WHERE t_b.id = t_a.id AND score >= 90);
-  ```
-
----
-
-## 8. Transactions & Crash Recovery
+Supported functions: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(expr [, offset [, default]])`, `LEAD(expr [, offset [, default]])`, `FIRST_VALUE(expr)`, `LAST_VALUE(expr)`, and `SUM`, `AVG`, `MIN`, `MAX`, `COUNT` over:
 
 ```sql
-BEGIN TRANSACTION;
-INSERT INTO orders VALUES (10, 50.0);
-UPDATE inventory SET stock = stock - 10 WHERE item_id = 1;
-COMMIT; -- or ROLLBACK;
+SELECT
+    emp_id,
+    dept,
+    salary,
+    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS dept_rank,
+    SUM(salary) OVER (PARTITION BY dept ORDER BY emp_id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM employees;
 ```
 
-- Auto-commit statements are atomic; `BEGIN TRANSACTION` acquires canonical per-table locks via `AsyncReaderWriterLock` and releases them on `COMMIT` / `ROLLBACK`.
-- On startup, `CatalogManager.Load()` validates `glacier.wal` headers and replays committed records past the checkpoint LSN while ignoring aborted or uncommitted transactions.
-- `catalog.Checkpoint()` flushes dirty `CommittedSnapshot` DataFrames atomically to `.ipc` files and resets `glacier.wal`.
+- `PARTITION BY` treats `NULL == NULL` as a shared partition.
+- Empty window frames return `0` for `COUNT` and `NULL` for `SUM`, `AVG`, `MIN`, `MAX`, `FIRST_VALUE`, and `LAST_VALUE`.
+
+### Set Operations & Derived Tables
+
+- `UNION ALL`, `UNION`, `INTERSECT`, and `EXCEPT` (`INTERSECT` binds tighter than `UNION`/`EXCEPT`) with automatic column type promotion (`INT` -> `BIGINT` -> `FLOAT`) and SQL `NULL == NULL` distinct equality.
+- Derived subqueries in `FROM (SELECT ...) AS sub` and `JOIN (SELECT ...) AS sub ON ...`.
+
+### Inequality & Range Joins
+
+`QueryPlanner` supports multi-predicate, inequality (`<`, `<=`, `>`, `>=`, `<>`), and `BETWEEN` range joins across `INNER`, `LEFT`, `RIGHT`, and `FULL OUTER`:
+
+```sql
+SELECT s.emp, b.band
+FROM salaries s
+LEFT JOIN bands b ON s.sal BETWEEN b.min_sal AND b.max_sal;
+```
 
 ---
 
-## 9. Triggers
+## 6. Conditional, Cast & Pattern Expressions
 
-`Glacier.Sql` supports persistent `AFTER` and `INSTEAD OF` triggers with virtual `inserted` and `deleted` tables and recursive trigger cascading:
-
-```sql
-CREATE TRIGGER audit_log ON orders
-AFTER INSERT
-AS
-INSERT INTO order_history
-SELECT id, qty, 'INSERTED' FROM inserted;
-
-CREATE TRIGGER route_large ON orders
-INSTEAD OF INSERT
-AS
-INSERT INTO high_value_orders SELECT * FROM inserted WHERE amount >= 1000;
-
-DROP TRIGGER audit_log;
-```
-
-Auto-commit DML on tables with `AFTER` triggers automatically wraps base mutations and cascading triggers inside an implicit transaction so any failure rolls back the entire chain atomically.
+- `CASE WHEN cond THEN val ... ELSE fallback END` (searched) and `CASE expr WHEN val THEN res ... END` (simple)
+- `IIF(cond, true_val, false_val)`
+- `COALESCE(e1, e2, ...)` and `NULLIF(e1, e2)`
+- `CAST(expr AS type)` (throws on invalid conversion) and `TRY_CAST(expr AS type)` (returns `NULL` on invalid conversion)
+- `BETWEEN` / `NOT BETWEEN`, `LIKE` / `NOT LIKE` (with `%`, `_`, and optional `ESCAPE`), and `%` modulo
 
 ---
 
-## 10. Information Schema
+## 7. Direct External File Queries
+
+Query `.parquet`, `.csv`, and `.ipc` files directly in `FROM` or `JOIN` (or via `READ_PARQUET('...')`, `READ_CSV('...')`, `READ_IPC('...')`):
 
 ```sql
-SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES;
-
-SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_NAME = 'customers';
+SELECT region, SUM(amount) AS total
+FROM './data/sales.parquet'
+WHERE amount > 10.0
+GROUP BY region
+ORDER BY total DESC;
 ```
+
+Hosts can disable external file access via `context.AllowExternalFileQueries = false` or confine paths to a root folder via `context.ExternalFileBaseDirectory`.
+
+---
+
+## 8. Parameterized & Prepared Statements
+
+```csharp
+// Named parameters (@name or $name)
+ExecuteResult r1 = await engine.ExecuteAsync(
+    "SELECT name FROM customers WHERE age >= @minAge AND name LIKE @pattern",
+    ctx,
+    new Dictionary<string, object?> { ["minAge"] = 21, ["pattern"] = "A%" });
+
+// Positional parameters (?)
+ExecuteResult r2 = await engine.ExecuteAsync(
+    "SELECT name FROM customers WHERE customer_id = ?",
+    ctx,
+    1);
+
+// Thread-safe reusable prepared statement
+PreparedSqlStatement prep = engine.Prepare("SELECT * FROM customers WHERE customer_id = @id");
+ExecuteResult r3 = await prep.ExecuteAsync(ctx, new Dictionary<string, object?> { ["id"] = 1 });
+```
+
+---
+
+## 9. SQL Views, Subqueries, Transactions, Triggers & Information Schema
+
+- **Views:** `CREATE VIEW name AS ...` (supports v2 CTEs, windows, set ops, and derived tables) and `DROP VIEW name`.
+- **Subqueries:** Scalar subqueries, `IN` / `NOT IN` (3-valued `NULL`), and correlated `EXISTS` / `NOT EXISTS`.
+- **Transactions:** `BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK` with per-table `AsyncReaderWriterLock` isolation and `glacier.wal` crash recovery.
+- **Triggers:** `AFTER` and `INSTEAD OF` triggers with virtual `inserted` / `deleted` DataFrames and implicit transaction wrapping.
+- **Information Schema:** `INFORMATION_SCHEMA.TABLES` and `INFORMATION_SCHEMA.COLUMNS`.

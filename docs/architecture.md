@@ -1,6 +1,6 @@
 # Glacier.Sql Architecture
 
-`Glacier.Sql` is an embedded relational query layer compiled onto `Glacier.Polaris`. Instead of building a row-by-row volcano iterator engine, SQL queries are compiled into Polaris `LazyFrame` graphs backed by an in-memory buffer pool and CRC32 Write-Ahead Log.
+`Glacier.Sql` is an embedded relational and analytical query engine compiled onto `Glacier.Polaris`. Queries flow through a span-based lexer, Pratt/recursive-descent parser, immutable parameter binder, and cost-aware `QueryPlanner` backed by an in-memory buffer pool and CRC32 Write-Ahead Log.
 
 ---
 
@@ -18,11 +18,15 @@
   'fontFamily': 'Inter, Segoe UI, sans-serif'
 }}}%%
 flowchart TD
-    Sql["SQL Script / MCP Call"] --> Lexer["SqlLexer (Span Tokenizer)"]
+    Sql["SQL Script / PreparedSqlStatement / MCP Call"] --> Lexer["SqlLexer (Span Tokenizer)"]
     Lexer --> Parser["TSqlParser (Pratt + Recursive Descent AST)"]
-    Parser --> Engine["SqlEngine (Tx, Constraints, Triggers)"]
-    Engine -->|SELECT / View / Subquery| Planner["QueryPlanner"]
-    Planner -->|View Expansion + Join Key Alignment| Lazy["Polaris LazyFrame Graph"]
+    Parser --> Binder["SqlParameterBinder (@p / $p / ?)"]
+    Binder --> Engine["SqlEngine (Tx, Constraints, Triggers)"]
+    Engine -->|SELECT / CTE / SetOp| Planner["QueryPlanner v2"]
+    Planner -->|WITH + RECURSIVE| Cte["CteScope Fixed-Point Evaluator"]
+    Planner -->|Leaves| Sources["Catalog Tables + Views + Derived Tables + Parquet/CSV/IPC Scans"]
+    Sources -->|Predicate & Projection Pushdown + Cost Reorder| Joins["Polaris Hash Joins + Hybrid Equi/Range/Inequality Joins"]
+    Joins -->|GROUP BY / HAVING -> Window -> ORDER BY / OFFSET| Lazy["Polaris LazyFrame Graph + Columnar Evaluator"]
     Lazy -->|Vectorized SIMD Execution| Pool["TableBufferPool (CommittedSnapshot)"]
     Engine -->|INSERT / UPDATE / DELETE| Entry["TableBufferEntry Staging"]
     Entry -->|CRC32 Frames| Wal["WalWriter -> glacier.wal"]
@@ -33,32 +37,26 @@ flowchart TD
 
 ## Key Subsystems
 
-### 1. Lexer & Pratt Parser (`SqlLexer`, `TSqlParser`, `SqlAst`)
+### 1. Lexer, AST & Pratt Parser (`SqlLexer`, `TSqlParser`, `SqlAst`)
 
-- `SqlLexer` tokenizes T-SQL identifiers, bracketed/quoted strings, numeric literals, comments, and operators.
-- `TSqlParser` uses recursive descent for statements (`CREATE`/`ALTER`/`DROP`, `INSERT`/`UPDATE`/`DELETE`, `SELECT`, `BEGIN`/`COMMIT`/`ROLLBACK`, `VIEW`, `TRIGGER`) paired with precedence-climbing Pratt parsing for arithmetic, boolean, comparison, `IN`, and `EXISTS` expressions.
+- `SqlLexer` tokenizes T-SQL identifiers, bracketed/quoted strings, numeric literals, comments, operators (including `%`), and parameter tokens (`@name`, `$name`, `?` when enabled via `Prepare` / parameterized `ExecuteAsync`).
+- `TSqlParser` uses recursive descent for statements (`CREATE`/`ALTER`/`DROP`, `INSERT`/`UPDATE`/`DELETE`, `WITH` CTEs, `SELECT`, set operations `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `BEGIN`/`COMMIT`/`ROLLBACK`, `VIEW`, `TRIGGER`) paired with precedence-climbing Pratt parsing for arithmetic, boolean, comparison, `CASE`, `CAST`/`TRY_CAST`, `BETWEEN`, `LIKE`, `IN`, `EXISTS`, and `OVER (...)` window specifications.
 
-### 2. Vectorized `QueryPlanner` Compilation
+### 2. Prepared Statements & Parameter Binding (`PreparedSqlStatement`, `SqlParameterBinder`)
 
-`QueryPlanner` translates a `SelectStatement` AST directly into Polaris `LazyFrame` operations:
+- `SqlEngine.Prepare(string)` tokenizes and parses a SQL statement once into an immutable `PreparedSqlStatement` containing extracted named and positional parameter metadata.
+- On each execution, `SqlParameterBinder` produces a fresh rewritten AST substituting bound `SqlLiteral` values so concurrent threads can share one prepared statement safely without SQL injection risks.
 
-- Views stored in `CatalogManager` expand recursively as sub-plans.
-- Join conditions with mismatched key names rename right-hand keys automatically before `LazyFrame.Join`.
-- Scalar subqueries evaluate first into literal constants (`Expr.Lit`), while correlated `EXISTS` / `NOT EXISTS` subqueries lower into semi-/anti-join reductions preserving 3-valued `NULL` logic.
-- Aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), `GROUP BY`, `HAVING`, `ORDER BY`, and `TOP n` map straight to Polaris columnar operators.
+### 3. Cost-Aware `QueryPlanner` (`QueryPlanner.*.cs`)
 
-### 3. Buffer Pool & Storage (`TableBufferPool`, `TableBufferEntry`, `TableStorage`)
+- **CTEs & Recursive Queries (`QueryPlanner.SetOpsAndCtes.cs`):** Evaluates non-recursive `WITH` chains in scoped order and runs `WITH [RECURSIVE]` fixed-point `UNION ALL` / `UNION` loops up to `OPTION (MAXRECURSION n)` / `ExecutionContext.MaxRecursionDepth`.
+- **Leaf Sources & Direct File Queries:** Resolves catalog tables, views, derived subqueries in `FROM`/`JOIN`, and external `.parquet`, `.csv`, and `.ipc` files (subject to `ExecutionContext.AllowExternalFileQueries` and `ExternalFileBaseDirectory` guards) using `LazyFrame.ScanParquet`, `LazyFrame.ScanCsv`, and `TableStorage.ReadFromFile`.
+- **Predicate Pushdown & Cost-Based Join Reordering (`QueryPlanner.Optimizer.cs`):** Partitions single-leaf `WHERE` conjuncts safely (respecting `LEFT`/`RIGHT`/`FULL` outer-join preservation boundaries), pushes projections into Parquet/CSV scans, and reorders connected `INNER JOIN` graphs based on live buffer-pool row counts and predicate selectivity (`QueryPlanner.ExplainOptimizationPlan`).
+- **Equi, Hybrid & Range Joins (`QueryPlanner.Joins.cs`):** Delegates pure equality joins to Polaris hash joins, accelerates range/inequality joins (`<`, `<=`, `>`, `>=`, `BETWEEN`) with binary-search range sweeps, and preserves unmatched rows across `INNER`, `LEFT`, `RIGHT`, and `FULL OUTER` joins.
+- **Window Functions & Columnar Expressions (`QueryPlanner.Windows.cs`, `QueryPlanner.ColumnarEval.cs`):** Evaluates `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and framed/running `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` over `PARTITION BY` (`NULL == NULL`), `ORDER BY`, and `ROWS`/`RANGE BETWEEN` frames (returning `0` for `COUNT` and `NULL` for other aggregates on empty frames). Evaluates `CASE`, `COALESCE`, `NULLIF`, `CAST`, `TRY_CAST`, `IIF`, `LIKE`, and `%` with full `ValidityMask` NULL propagation while keeping pure predicates in Polaris `Expr`.
 
-- **Buffer caching:** `TableBufferPool` loads Apache Arrow `.ipc` backing files on demand into memory-resident `TableBufferEntry` handles keyed case-insensitively by table name and tracked by `Guid TableId`.
-- **Staging vs. committed state:** Active writes accumulate in transactional staging buffers (`CommittedSnapshot` remains isolated for concurrent readers until `COMMIT`).
-- **Constraint & trigger enforcement:** `SqlEngine` checks `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, and `CHECK` constraints before committing mutations and builds virtual `inserted`/`deleted` DataFrames when dispatching `AFTER` or `INSTEAD OF` trigger chains.
+### 4. Buffer Pool, WAL & Async Concurrency (`TableBufferPool`, `glacier.wal`, `AsyncReaderWriterLock`)
 
-### 4. Write-Ahead Log & Crash Recovery (`glacier.wal`)
-
-- `WalWriter` appends binary `WalRecord` frames (`TxBegin`, `RowInsert`, `RowUpdateDelta`, `RowDeleteDelta`, `TxCommit`, `TxAbort`, etc.) protected by IEEE 802.3 CRC32 checksums (`Crc32.cs`) inside a 32-byte validated header file.
-- `CatalogManager.Load()` fails closed with `InvalidDataException` on corrupt WAL headers, halts cleanly on torn EOF frames during `WalReader` scans, and replays only committed mutations matching active `TableId`s past the checkpoint LSN.
-- `CatalogManager.Checkpoint()` atomically writes dirty `CommittedSnapshot` tables via temporary `.ipc` swaps and truncates `glacier.wal` back to its 32-byte header when no transactions remain active.
-
-### 5. Async-Fair Concurrency (`AsyncReaderWriterLock`)
-
-Standard .NET `ReaderWriterLockSlim` enforces thread affinity and throws across `await` continuation boundaries. `Glacier.Sql` uses a queue-based `AsyncReaderWriterLock` (`TaskCompletionSource<bool>` + owned `LockReleaser` tokens + `UpgradeReadToWriteAsync`) so read/write locks safely span async query execution and multi-statement transactions. Canonical lock ordering across multi-table operations prevents deadlocks.
+- `TableBufferPool` loads Arrow `.ipc` snapshots on demand into `TableBufferEntry` instances tracked by `Guid TableId`, keeping `CommittedSnapshot` isolated from active transactional mutations.
+- `WalWriter` / `WalReader` protect `glacier.wal` frames with IEEE 802.3 CRC32 checksums and fail-closed startup recovery.
+- `AsyncReaderWriterLock` provides deadlock-free queue-ordered async locking across `await` boundaries, with canonical alphabetical multi-table lock ordering and read-only lock skipping for CTEs and external file sources.

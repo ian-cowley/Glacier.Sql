@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -56,7 +55,7 @@ namespace Glacier.Sql.Host.Mcp
     internal sealed class McpServerInfo
     {
         public string Name { get; set; } = "Glacier.Sql";
-        public string Version { get; set; } = "1.1.1";
+        public string Version { get; set; } = "2.0.0";
     }
 
     internal sealed class McpToolsListResult
@@ -120,19 +119,9 @@ namespace Glacier.Sql.Host.Mcp
         private readonly string? _logPath;
         private bool _disposed;
 
-        private static string ResolveServerVersion()
-        {
-            var asm = typeof(SqlMcpServer).Assembly;
-            var infoAttr = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
-            if (!string.IsNullOrWhiteSpace(infoAttr?.InformationalVersion))
-            {
-                string ver = infoAttr.InformationalVersion;
-                int plusIdx = ver.IndexOf('+');
-                return plusIdx > 0 ? ver.Substring(0, plusIdx) : ver;
-            }
+        internal const string ServerVersion = "2.0.0";
 
-            return asm.GetName().Version?.ToString(3) ?? "1.1.1";
-        }
+        private static string ResolveServerVersion() => ServerVersion;
 
         internal static string? ResolveLogPath(string dataDirectory)
         {

@@ -347,6 +347,10 @@ namespace Glacier.Sql.Catalog
                 {
                     seriesList.Add(new Int32Series(col.Name, 0));
                 }
+                else if (dt == "BIGINT" || dt == "INT64")
+                {
+                    seriesList.Add(new Int64Series(col.Name, 0));
+                }
                 else if (dt == "FLOAT" || dt == "DOUBLE" || dt == "REAL")
                 {
                     seriesList.Add(new Float64Series(col.Name, 0));

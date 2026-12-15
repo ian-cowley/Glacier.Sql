@@ -5,11 +5,13 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <Version>1.1.1</Version>
-    <PackageReleaseNotes>v1.1.1: Fixed SQL execution/binding bugs and aligned Glacier.Polaris 1.2.6 dependency.</PackageReleaseNotes>
+    <Version>2.0.0</Version>
+    <PackageReleaseNotes>v2.0.0: Added CTEs (including recursive CTEs), window functions, set operations, derived tables, inequality/range joins, CASE/COALESCE/NULLIF/CAST/TRY_CAST/IIF, direct Parquet/CSV/IPC file queries, prepared/parameterized statements, and cost-based join reordering with predicate pushdown.</PackageReleaseNotes>
     <Description>High-performance T-SQL query execution engine built on top of the Glacier.Polaris columnar memory DataFrame engine.</Description>
     <Authors>Glacier Contributors</Authors>
     <PackageTags>sql query-engine polaris dataframe arrow ipc db database transactional locks triggers</PackageTags>

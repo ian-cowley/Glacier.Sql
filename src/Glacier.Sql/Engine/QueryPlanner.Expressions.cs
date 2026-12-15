@@ -26,25 +26,102 @@ namespace Glacier.Sql.Engine
             return fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" || fn == "COUNT";
         }
 
-        private static bool IsBitColumn(SqlExpression expr, List<ActiveTableInfo> activeTables)
+        private static string? GetColumnSqlType(SqlExpression expr, List<ActiveTableInfo>? activeTables)
         {
-            if (expr is not SqlColumnRef colRef) return false;
-            foreach (var t in activeTables)
+            if (activeTables == null) return null;
+            if (expr is SqlColumnRef colRef)
             {
-                if (colRef.Prefix != null &&
-                    !colRef.Prefix.Equals(t.Alias ?? t.Name, StringComparison.OrdinalIgnoreCase))
+                foreach (var t in activeTables)
                 {
-                    continue;
-                }
+                    if (colRef.Prefix != null &&
+                        !colRef.Prefix.Equals(t.Alias ?? t.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-                var colMeta = t.Metadata.Columns.FirstOrDefault(c => c.Name.Equals(colRef.ColumnName, StringComparison.OrdinalIgnoreCase));
-                if (colMeta != null)
-                {
-                    string dt = colMeta.DataType.ToUpperInvariant();
-                    return dt == "BIT" || dt == "BOOLEAN";
+                    var colMeta = t.Metadata.Columns.FirstOrDefault(c => c.Name.Equals(colRef.ColumnName, StringComparison.OrdinalIgnoreCase));
+                    if (colMeta != null)
+                    {
+                        return colMeta.DataType.ToUpperInvariant();
+                    }
                 }
             }
-            return false;
+            else if (expr is SqlLiteral lit && lit.Value != null)
+            {
+                return lit.Value switch
+                {
+                    int => "INT",
+                    long => "BIGINT",
+                    double or float => "FLOAT",
+                    bool => "BIT",
+                    string => "VARCHAR",
+                    _ => null
+                };
+            }
+            return null;
+        }
+
+        private static bool IsBitColumn(SqlExpression expr, List<ActiveTableInfo> activeTables)
+        {
+            string? dt = GetColumnSqlType(expr, activeTables);
+            return dt == "BIT" || dt == "BOOLEAN";
+        }
+
+        private static void CoerceExprPairForPolaris(
+            SqlExpression leftAst,
+            SqlExpression rightAst,
+            ref Expr left,
+            ref Expr right,
+            List<ActiveTableInfo>? activeTables)
+        {
+            if (activeTables == null) return;
+
+            if (IsBitColumn(leftAst, activeTables) && rightAst is SqlLiteral { Value: int rBit })
+            {
+                right = Expr.Lit(rBit != 0);
+                return;
+            }
+            if (IsBitColumn(rightAst, activeTables) && leftAst is SqlLiteral { Value: int lBit })
+            {
+                left = Expr.Lit(lBit != 0);
+                return;
+            }
+
+            string? lt = GetColumnSqlType(leftAst, activeTables);
+            string? rt = GetColumnSqlType(rightAst, activeTables);
+            if (lt == null || rt == null || lt == "UNKNOWN" || rt == "UNKNOWN") return;
+
+            bool lFloat = lt is "FLOAT" or "DOUBLE" or "REAL";
+            bool rFloat = rt is "FLOAT" or "DOUBLE" or "REAL";
+            bool lBigInt = lt is "BIGINT" or "INT64";
+            bool rBigInt = rt is "BIGINT" or "INT64";
+            bool lInt = lt is "INT" or "INTEGER";
+            bool rInt = rt is "INT" or "INTEGER";
+
+            if (lFloat && (rInt || rBigInt))
+            {
+                right = rightAst is SqlLiteral { Value: { } rv }
+                    ? Expr.Lit(Convert.ToDouble(rv, CultureInfo.InvariantCulture))
+                    : right.Cast(typeof(double));
+            }
+            else if (rFloat && (lInt || lBigInt))
+            {
+                left = leftAst is SqlLiteral { Value: { } lv }
+                    ? Expr.Lit(Convert.ToDouble(lv, CultureInfo.InvariantCulture))
+                    : left.Cast(typeof(double));
+            }
+            else if (lBigInt && rInt)
+            {
+                right = rightAst is SqlLiteral { Value: { } rv }
+                    ? Expr.Lit(Convert.ToInt64(rv, CultureInfo.InvariantCulture))
+                    : right.Cast(typeof(long));
+            }
+            else if (rBigInt && lInt)
+            {
+                left = leftAst is SqlLiteral { Value: { } lv }
+                    ? Expr.Lit(Convert.ToInt64(lv, CultureInfo.InvariantCulture))
+                    : left.Cast(typeof(long));
+            }
         }
 
         private delegate Expr CompileWithNullDelegate(SqlExpression expr, out bool isAlwaysNull);
@@ -65,10 +142,19 @@ namespace Glacier.Sql.Engine
         {
             return expr switch
             {
+                SqlWindowExpression win => win.Function.Arguments.Any(HasAggregateFunction) ||
+                                           win.Over.PartitionBy.Any(HasAggregateFunction) ||
+                                           win.Over.OrderBy.Any(o => HasAggregateFunction(o.Expression)),
                 SqlFunctionCall call => IsAggregateFunction(call) || call.Arguments.Any(HasAggregateFunction),
                 SqlBinaryExpression binary => HasAggregateFunction(binary.Left) || HasAggregateFunction(binary.Right),
                 SqlUnaryExpression unary => HasAggregateFunction(unary.Operand),
                 SqlInListExpression inList => HasAggregateFunction(inList.Left) || inList.List.Any(HasAggregateFunction),
+                SqlCaseExpression c => (c.InputExpression != null && HasAggregateFunction(c.InputExpression)) ||
+                                       c.WhenClauses.Any(w => HasAggregateFunction(w.Condition) || HasAggregateFunction(w.Result)) ||
+                                       (c.ElseExpression != null && HasAggregateFunction(c.ElseExpression)),
+                SqlCastExpression cast => HasAggregateFunction(cast.Expression),
+                SqlBetweenExpression btw => HasAggregateFunction(btw.Expression) || HasAggregateFunction(btw.Low) || HasAggregateFunction(btw.High),
+                SqlLikeExpression lk => HasAggregateFunction(lk.Expression) || HasAggregateFunction(lk.Pattern),
                 _ => false
             };
         }
@@ -81,6 +167,21 @@ namespace Glacier.Sql.Engine
         {
             switch (expr)
             {
+                case SqlWindowExpression win:
+                    foreach (var arg in win.Function.Arguments)
+                    {
+                        ExtractAggregateCalls(arg, aggList, keyToTempAlias, activeTables);
+                    }
+                    foreach (var pb in win.Over.PartitionBy)
+                    {
+                        ExtractAggregateCalls(pb, aggList, keyToTempAlias, activeTables);
+                    }
+                    foreach (var ob in win.Over.OrderBy)
+                    {
+                        ExtractAggregateCalls(ob.Expression, aggList, keyToTempAlias, activeTables);
+                    }
+                    break;
+
                 case SqlFunctionCall call when IsAggregateFunction(call):
                     string key = GetAggregateCanonicalKey(call, activeTables);
                     if (!keyToTempAlias.ContainsKey(key))
@@ -113,6 +214,33 @@ namespace Glacier.Sql.Engine
                     {
                         ExtractAggregateCalls(item, aggList, keyToTempAlias, activeTables);
                     }
+                    break;
+
+                case SqlCaseExpression caseExpr:
+                    if (caseExpr.InputExpression != null)
+                        ExtractAggregateCalls(caseExpr.InputExpression, aggList, keyToTempAlias, activeTables);
+                    foreach (var w in caseExpr.WhenClauses)
+                    {
+                        ExtractAggregateCalls(w.Condition, aggList, keyToTempAlias, activeTables);
+                        ExtractAggregateCalls(w.Result, aggList, keyToTempAlias, activeTables);
+                    }
+                    if (caseExpr.ElseExpression != null)
+                        ExtractAggregateCalls(caseExpr.ElseExpression, aggList, keyToTempAlias, activeTables);
+                    break;
+
+                case SqlCastExpression castExpr:
+                    ExtractAggregateCalls(castExpr.Expression, aggList, keyToTempAlias, activeTables);
+                    break;
+
+                case SqlBetweenExpression btw:
+                    ExtractAggregateCalls(btw.Expression, aggList, keyToTempAlias, activeTables);
+                    ExtractAggregateCalls(btw.Low, aggList, keyToTempAlias, activeTables);
+                    ExtractAggregateCalls(btw.High, aggList, keyToTempAlias, activeTables);
+                    break;
+
+                case SqlLikeExpression lk:
+                    ExtractAggregateCalls(lk.Expression, aggList, keyToTempAlias, activeTables);
+                    ExtractAggregateCalls(lk.Pattern, aggList, keyToTempAlias, activeTables);
                     break;
             }
         }
@@ -195,7 +323,10 @@ namespace Glacier.Sql.Engine
                         return aliasedExpr;
                     }
                     string resolvedName = ResolveColumnName(col, activeTables);
-                    if (!groupColumnsSet.Contains(resolvedName))
+                    if (!groupColumnsSet.Contains(resolvedName) &&
+                        !resolvedName.StartsWith("__agg_", StringComparison.Ordinal) &&
+                        !resolvedName.StartsWith("__win_", StringComparison.Ordinal) &&
+                        !resolvedName.StartsWith("__expr_", StringComparison.Ordinal))
                     {
                         throw new Exception($"Column '{col}' must appear in the GROUP BY clause or be used in an aggregate function.");
                     }
@@ -226,6 +357,19 @@ namespace Glacier.Sql.Engine
                 case SqlInSubqueryExpression inSubExpr:
                     isAlwaysNull = false;
                     return CompileInSubquery(inSubExpr, negated: false, CompileSub, activeTables, inserted, deleted, materializedSubqueries);
+
+                case SqlBetweenExpression btw:
+                    isAlwaysNull = false;
+                    var btwVal = CompileSub(btw.Expression, out bool valNull);
+                    var btwLow = CompileSub(btw.Low, out bool lowNull);
+                    var btwHigh = CompileSub(btw.High, out bool highNull);
+                    if (valNull || lowNull || highNull) return CreateUnknownBooleanExpr();
+                    var btwValForLow = btwVal;
+                    var btwValForHigh = btwVal;
+                    CoerceExprPairForPolaris(btw.Expression, btw.Low, ref btwValForLow, ref btwLow, activeTables);
+                    CoerceExprPairForPolaris(btw.Expression, btw.High, ref btwValForHigh, ref btwHigh, activeTables);
+                    var inRange = (btwValForLow >= btwLow) & (btwValForHigh <= btwHigh);
+                    return btw.Negated ? (inRange == Expr.Lit(false)) : inRange;
 
                 case SqlSubqueryExpression:
                 case SqlExistsExpression:
@@ -395,6 +539,21 @@ namespace Glacier.Sql.Engine
                         negated: false,
                         CompileSub);
 
+                case SqlBetweenExpression btw:
+                {
+                    isAlwaysNull = false;
+                    var btwVal = CompileSub(btw.Expression, out bool valNull);
+                    var btwLow = CompileSub(btw.Low, out bool lowNull);
+                    var btwHigh = CompileSub(btw.High, out bool highNull);
+                    if (valNull || lowNull || highNull) return CreateUnknownBooleanExpr();
+                    var btwValForLow = btwVal;
+                    var btwValForHigh = btwVal;
+                    CoerceExprPairForPolaris(btw.Expression, btw.Low, ref btwValForLow, ref btwLow, activeTables);
+                    CoerceExprPairForPolaris(btw.Expression, btw.High, ref btwValForHigh, ref btwHigh, activeTables);
+                    var inRange = (btwValForLow >= btwLow) & (btwValForHigh <= btwHigh);
+                    return btw.Negated ? (inRange == Expr.Lit(false)) : inRange;
+                }
+
                 case SqlUnaryExpression unary:
                     return CompileUnaryWithNull(unary, CompileSub, activeTables, inserted, deleted, materializedSubqueries, out isAlwaysNull);
 
@@ -561,16 +720,9 @@ namespace Glacier.Sql.Engine
                 }
             }
 
-            if (activeTables != null && !leftIsNull && !rightIsNull)
+            if (!leftIsNull && !rightIsNull)
             {
-                if (IsBitColumn(binary.Left, activeTables) && binary.Right is SqlLiteral { Value: int rBit })
-                {
-                    right = Expr.Lit(rBit != 0);
-                }
-                else if (IsBitColumn(binary.Right, activeTables) && binary.Left is SqlLiteral { Value: int lBit })
-                {
-                    left = Expr.Lit(lBit != 0);
-                }
+                CoerceExprPairForPolaris(binary.Left, binary.Right, ref left, ref right, activeTables);
             }
 
             isAlwaysNull = false;

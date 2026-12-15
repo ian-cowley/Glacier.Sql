@@ -23,9 +23,51 @@ namespace Glacier.Sql.Engine
             return PlanQueryAsync(select, inserted, deleted).GetAwaiter().GetResult();
         }
 
-        public async Task<LazyFrame> PlanQueryAsync(SelectStatement select, DataFrame? inserted = null, DataFrame? deleted = null)
+        public Task<LazyFrame> PlanQueryAsync(SelectStatement select, DataFrame? inserted = null, DataFrame? deleted = null)
+        {
+            return PlanQueryInternalAsync(select, inserted, deleted, cteScope: null, options: null);
+        }
+
+        internal Task<LazyFrame> PlanQueryAsync(
+            SelectStatement select,
+            DataFrame? inserted,
+            DataFrame? deleted,
+            PlanExecutionOptions? options)
+        {
+            return PlanQueryInternalAsync(select, inserted, deleted, cteScope: null, options);
+        }
+
+        private async Task<LazyFrame> PlanQueryInternalAsync(
+            SelectStatement select,
+            DataFrame? inserted,
+            DataFrame? deleted,
+            CteScope? cteScope,
+            PlanExecutionOptions? options)
+        {
+            ValidateNoWindowInClauses(select);
+
+            if (select.WithCtes.Count > 0)
+            {
+                cteScope = await EvaluateCtesAsync(select, cteScope, inserted, deleted, options).ConfigureAwait(false);
+            }
+
+            if (select.SetOperations.Count > 0)
+            {
+                return await ExecuteSetOperationsAsync(select, inserted, deleted, cteScope, options).ConfigureAwait(false);
+            }
+
+            return await PlanQueryCoreAsync(select, inserted, deleted, cteScope, options).ConfigureAwait(false);
+        }
+
+        private async Task<LazyFrame> PlanQueryCoreAsync(
+            SelectStatement select,
+            DataFrame? inserted,
+            DataFrame? deleted,
+            CteScope? cteScope,
+            PlanExecutionOptions? options)
         {
             var materializedSubqueries = new Dictionary<object, object?>();
+            var subqueryCounter = new SubqueryCounter();
 
             if (select.From == null)
             {
@@ -36,190 +78,276 @@ namespace Glacier.Sql.Engine
                 var clonedDummyProjs = new List<SelectItem>(select.Projections.Count);
                 foreach (var p in select.Projections)
                 {
-                    var (rewrittenExpr, _) = await MaterializeSubqueriesInExpressionAsync(
+                    var (rewrittenExpr, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
                         p.Expression,
                         activeTables: null,
-                        currentLazy: null,
+                        currentLazy: lazy,
                         inserted,
                         deleted,
                         materializedSubqueries,
-                        subqueryCounter: new SubqueryCounter()).ConfigureAwait(false);
+                        subqueryCounter,
+                        cteScope,
+                        options).ConfigureAwait(false);
+                    if (updatedLazy != null) lazy = updatedLazy;
                     clonedDummyProjs.Add(new SelectItem(rewrittenExpr, p.Alias));
+                }
+
+                (lazy, clonedDummyProjs, _) = await MaterializeWindowExpressionsAsync(
+                    lazy, clonedDummyProjs, new List<SqlOrderBy>(), null, null, null, inserted, deleted, materializedSubqueries, cteScope, options).ConfigureAwait(false);
+
+                for (int i = 0; i < clonedDummyProjs.Count; i++)
+                {
+                    var p = clonedDummyProjs[i];
+                    var (rewrittenColExpr, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                        p.Expression, null, lazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    lazy = nextLazy;
+                    clonedDummyProjs[i] = new SelectItem(rewrittenColExpr, p.Alias);
                 }
 
                 var dummyProj = clonedDummyProjs
                     .Select(p => CompileExpression(p.Expression, null, false, inserted, deleted, materializedSubqueries).Alias(p.Alias ?? "result"))
                     .ToArray();
-                return lazy.Select(dummyProj);
+                lazy = lazy.Select(dummyProj);
+                return ApplyOffsetAndLimit(lazy, select);
             }
 
-            // 1. Resolve FROM clause
-            if (select.From is not SqlTableSource source)
+            // 1. Resolve all leaf table references (catalog tables, views, CTEs, derived subqueries, Parquet/CSV/IPC files)
+            int totalLeaves = 1 + select.Joins.Count;
+            var leafRefs = new List<SqlTableRef>(totalLeaves) { select.From };
+            foreach (var j in select.Joins) leafRefs.Add(j.Table);
+
+            var leafMetas = new List<TableMetadata>(totalLeaves);
+            var leafLazys = new List<LazyFrame>(totalLeaves);
+            var origLeafInfos = new List<ActiveTableInfo>(totalLeaves);
+            var estLeafRows = new List<long>(totalLeaves);
+
+            for (int i = 0; i < totalLeaves; i++)
             {
-                throw new NotSupportedException("Only standard table sources are supported in FROM clause currently.");
+                var (meta, leafLazy) = await ResolveTableRefAsync(leafRefs[i], inserted, deleted, isJoinedTable: i > 0, cteScope, options, neededColumns: null).ConfigureAwait(false);
+                leafMetas.Add(meta);
+                leafLazys.Add(leafLazy);
+                string logicalName = GetTableRefLogicalName(leafRefs[i], meta);
+                string? alias = GetTableRefAlias(leafRefs[i]);
+                origLeafInfos.Add(CreateIdentityActiveTable(logicalName, alias, meta));
+
+                long est = 1000;
+                if (leafRefs[i] is SqlTableSource ts && cteScope?.TryGet(ts.TableName, out var cteBound) == true && cteBound != null)
+                {
+                    est = cteBound.MaterializedFrame.RowCount;
+                }
+                else if (leafRefs[i] is SqlTableSource ts2 && _catalog.TableExists(ts2.TableName))
+                {
+                    var catMeta = _catalog.GetTable(ts2.TableName)!;
+                    var bufEntry = _catalog.BufferPool.GetOrLoad(catMeta);
+                    using (bufEntry.AcquireReadLock())
+                    {
+                        est = bufEntry.RowCount;
+                    }
+                }
+                estLeafRows.Add(est);
             }
 
-            var (tableMeta, currentLazy) = await ResolveTableSourceAsync(source.TableName, inserted, deleted, isJoinedTable: false).ConfigureAwait(false);
+            // 2. Projection Pushdown for external file scans + Predicate Pushdown into leaves before joins
+            var neededColsByLeaf = ComputeNeededColumnsByLeaf(select, origLeafInfos);
+            var (pushedByLeaf, remainingWhere) = PartitionWhereForPushdown(select.Where, origLeafInfos, select.Joins);
 
-            var activeTables = new List<ActiveTableInfo>
+            for (int i = 0; i < totalLeaves; i++)
             {
-                CreateIdentityActiveTable(source.TableName, source.Alias, tableMeta)
-            };
+                var leafActive = new List<ActiveTableInfo> { origLeafInfos[i] };
 
-            // Track exact physical column names in currentLazy as joins progress
-            var usedPhysicalCols = new HashSet<string>(tableMeta.Columns.Select(c => c.Name), StringComparer.OrdinalIgnoreCase);
-            var orderedPhysicalCols = new List<string>(tableMeta.Columns.Select(c => c.Name));
+                if (leafRefs[i] is SqlFileTableSource && neededColsByLeaf.TryGetValue(i, out var neededSet) && neededSet.Count > 0)
+                {
+                    var projCols = leafMetas[i].Columns
+                        .Where(c => neededSet.Contains(c.Name))
+                        .Select(c => Expr.Col(c.Name))
+                        .ToArray();
+                    if (projCols.Length > 0 && projCols.Length < leafMetas[i].Columns.Count)
+                    {
+                        leafLazys[i] = leafLazys[i].Select(projCols);
+                    }
+                }
 
-            // 2. Process JOINS
-            for (int joinHop = 0; joinHop < select.Joins.Count; joinHop++)
+                if (pushedByLeaf.TryGetValue(i, out var leafPreds))
+                {
+                    foreach (var pred in leafPreds)
+                    {
+                        var (rewrittenPred, nextLeafLazy) = await MaterializeColumnarExpressionsAsync(
+                            pred, leafActive, leafLazys[i], inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        leafLazys[i] = nextLeafLazy.Filter(CompileExpression(rewrittenPred, leafActive, false, inserted, deleted, materializedSubqueries));
+                        estLeafRows[i] = Math.Max(1L, (long)(estLeafRows[i] * 0.33));
+                    }
+                }
+            }
+
+            // 3. Process JOINS (using cost-based inner-join reordering when safe, else textual order)
+            var usedPhysicalCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var orderedPhysicalCols = new List<string>();
+            var activeTablesByOrigIdx = new ActiveTableInfo[totalLeaves];
+            LazyFrame currentLazy;
+
+            if (TryComputeOptimalInnerJoinOrder(select, origLeafInfos, estLeafRows, out int startLeafIdx, out var reorderedSteps))
             {
-                var join = select.Joins[joinHop];
-                if (join.Table is not SqlTableSource joinSource)
+                currentLazy = leafLazys[startLeafIdx];
+                var startMeta = leafMetas[startLeafIdx];
+                var startRef = leafRefs[startLeafIdx];
+                foreach (var c in startMeta.Columns) usedPhysicalCols.Add(c.Name);
+                orderedPhysicalCols.AddRange(startMeta.Columns.Select(c => c.Name));
+                activeTablesByOrigIdx[startLeafIdx] = CreateIdentityActiveTable(GetTableRefLogicalName(startRef, startMeta), GetTableRefAlias(startRef), startMeta);
+
+                var currentJoinedTables = new List<ActiveTableInfo> { activeTablesByOrigIdx[startLeafIdx] };
+
+                for (int stepIdx = 0; stepIdx < reorderedSteps.Count; stepIdx++)
                 {
-                    throw new NotSupportedException("Only standard table sources are supported in JOIN clause.");
+                    var step = reorderedSteps[stepIdx];
+                    int rIdx = step.RightLeafIndex;
+                    var joinTableMeta = leafMetas[rIdx];
+                    var joinLazy = leafLazys[rIdx];
+                    var joinRef = leafRefs[rIdx];
+
+                    var rightPhysMap = new Dictionary<string, string>(joinTableMeta.Columns.Count, StringComparer.OrdinalIgnoreCase);
+                    var rightPhysOrdered = new List<string>(joinTableMeta.Columns.Count);
+                    foreach (var col in joinTableMeta.Columns)
+                    {
+                        string physName = AllocateUniquePhysicalName(col.Name, usedPhysicalCols);
+                        rightPhysMap[col.Name] = physName;
+                        rightPhysOrdered.Add(physName);
+                    }
+
+                    var rightActiveInfo = new ActiveTableInfo(GetTableRefLogicalName(joinRef, joinTableMeta), GetTableRefAlias(joinRef), joinTableMeta, rightPhysMap);
+                    activeTablesByOrigIdx[rIdx] = rightActiveInfo;
+
+                    var leftTablesSnapshot = new List<ActiveTableInfo>(currentJoinedTables);
+                    var leftOrderedCols = new List<string>(orderedPhysicalCols);
+                    currentJoinedTables.Add(rightActiveInfo);
+
+                    string leftKeyPhys = activeTablesByOrigIdx[step.EdgeLeftLeafIndex!.Value].PhysicalColumns[step.LeftColOrig!];
+                    string rightKeyOrig = step.RightColOrig!;
+
+                    var leftDf = await currentLazy.Collect().ConfigureAwait(false);
+                    var rightDf = await joinLazy.Collect().ConfigureAwait(false);
+
+                    if (leftDf.RowCount == 0 || rightDf.RowCount == 0)
+                    {
+                        currentLazy = BuildZeroRowJoinResult(leftDf, rightDf, leftTablesSnapshot, joinTableMeta, leftOrderedCols, rightPhysMap, rightPhysOrdered, "INNER").Lazy();
+                    }
+                    else
+                    {
+                        currentLazy = ExecutePureEquiJoin(
+                            leftDf.Lazy(),
+                            rightDf.Lazy(),
+                            new List<(string, string)> { (leftKeyPhys, rightKeyOrig) },
+                            "INNER",
+                            stepIdx,
+                            leftOrderedCols,
+                            rightPhysMap,
+                            rightPhysOrdered,
+                            usedPhysicalCols);
+                    }
+                    orderedPhysicalCols.AddRange(rightPhysOrdered);
                 }
+            }
+            else
+            {
+                currentLazy = leafLazys[0];
+                var firstMeta = leafMetas[0];
+                var firstRef = leafRefs[0];
+                foreach (var c in firstMeta.Columns) usedPhysicalCols.Add(c.Name);
+                orderedPhysicalCols.AddRange(firstMeta.Columns.Select(c => c.Name));
+                activeTablesByOrigIdx[0] = CreateIdentityActiveTable(GetTableRefLogicalName(firstRef, firstMeta), GetTableRefAlias(firstRef), firstMeta);
 
-                var (joinTableMeta, joinLazy) = await ResolveTableSourceAsync(joinSource.TableName, inserted, deleted, isJoinedTable: true).ConfigureAwait(false);
-                var leftTables = new List<ActiveTableInfo>(activeTables);
-                var rightTableList = new List<ActiveTableInfo> { CreateIdentityActiveTable(joinSource.TableName, joinSource.Alias, joinTableMeta) };
+                var currentJoinedTables = new List<ActiveTableInfo> { activeTablesByOrigIdx[0] };
 
-                // Allocate globally unique physical names for every column in the joined table BEFORE joining
-                var rightPhysMap = new Dictionary<string, string>(joinTableMeta.Columns.Count, StringComparer.OrdinalIgnoreCase);
-                var rightPhysOrdered = new List<string>(joinTableMeta.Columns.Count);
-                bool anyRightRenamed = false;
-
-                foreach (var col in joinTableMeta.Columns)
+                for (int joinHop = 0; joinHop < select.Joins.Count; joinHop++)
                 {
-                    string physName = AllocateUniquePhysicalName(col.Name, usedPhysicalCols);
-                    rightPhysMap[col.Name] = physName;
-                    rightPhysOrdered.Add(physName);
-                    if (!physName.Equals(col.Name, StringComparison.Ordinal))
+                    var join = select.Joins[joinHop];
+                    int rIdx = joinHop + 1;
+                    var joinTableMeta = leafMetas[rIdx];
+                    var joinLazy = leafLazys[rIdx];
+                    var joinRef = leafRefs[rIdx];
+
+                    var rightPhysMap = new Dictionary<string, string>(joinTableMeta.Columns.Count, StringComparer.OrdinalIgnoreCase);
+                    var rightPhysOrdered = new List<string>(joinTableMeta.Columns.Count);
+                    bool anyRightRenamed = false;
+
+                    foreach (var col in joinTableMeta.Columns)
                     {
-                        anyRightRenamed = true;
-                    }
-                }
-
-                var rightActiveInfo = new ActiveTableInfo(joinSource.TableName, joinSource.Alias, joinTableMeta, rightPhysMap);
-                activeTables.Add(rightActiveInfo);
-
-                var leftOrderedCols = new List<string>(orderedPhysicalCols);
-                string joinKind = join.JoinType.ToUpperInvariant();
-                string? leftKeyPhys = null;
-                string? rightKeyOrig = null;
-
-                if (joinKind != "CROSS")
-                {
-                    if (join.On == null)
-                    {
-                        throw new Exception($"ON clause is required for {join.JoinType} JOIN.");
+                        string physName = AllocateUniquePhysicalName(col.Name, usedPhysicalCols);
+                        rightPhysMap[col.Name] = physName;
+                        rightPhysOrdered.Add(physName);
+                        if (!physName.Equals(col.Name, StringComparison.Ordinal))
+                        {
+                            anyRightRenamed = true;
+                        }
                     }
 
-                    if (join.On is not SqlBinaryExpression binary || !binary.Operator.Equals("=", StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new NotSupportedException("Only equality join predicates (e.g. t1.id = t2.id) are supported currently.");
-                    }
+                    var rightActiveInfo = new ActiveTableInfo(GetTableRefLogicalName(joinRef, joinTableMeta), GetTableRefAlias(joinRef), joinTableMeta, rightPhysMap);
+                    activeTablesByOrigIdx[rIdx] = rightActiveInfo;
 
-                    if (binary.Left is not SqlColumnRef leftCol || binary.Right is not SqlColumnRef rightCol)
-                    {
-                        throw new NotSupportedException("Join predicates must reference columns on both sides.");
-                    }
+                    var leftTablesSnapshot = new List<ActiveTableInfo>(currentJoinedTables);
+                    var leftOrderedCols = new List<string>(orderedPhysicalCols);
+                    currentJoinedTables.Add(rightActiveInfo);
 
-                    (leftKeyPhys, rightKeyOrig) = ResolveJoinKeysBidirectional(leftCol, rightCol, leftTables, rightTableList);
-                }
-
-                // Collect both sides once so 0-row inputs (empty tables or empty intermediate joins)
-                // never hit Polaris 1.2.6 ApplyJoin/DataFrame.Concat's 0-column empty DataFrame crash.
-                var currentDf = await currentLazy.Collect().ConfigureAwait(false);
-                var joinDf = await joinLazy.Collect().ConfigureAwait(false);
-
-                if (currentDf.RowCount == 0 || joinDf.RowCount == 0)
-                {
-                    var zeroJoinDf = BuildZeroRowJoinResult(
-                        currentDf,
-                        joinDf,
-                        leftTables,
+                    currentLazy = await ExecuteSingleJoinAsync(
+                        currentLazy,
+                        joinLazy,
+                        join,
+                        joinHop,
+                        leftTablesSnapshot,
+                        rightActiveInfo,
                         joinTableMeta,
                         leftOrderedCols,
                         rightPhysMap,
                         rightPhysOrdered,
-                        joinKind);
-                    orderedPhysicalCols.AddRange(rightPhysOrdered);
-                    currentLazy = zeroJoinDf.Lazy();
-                    continue;
-                }
+                        anyRightRenamed,
+                        usedPhysicalCols,
+                        inserted,
+                        deleted,
+                        materializedSubqueries,
+                        cteScope,
+                        options).ConfigureAwait(false);
 
-                currentLazy = currentDf.Lazy();
-                joinLazy = joinDf.Lazy();
-
-                if (joinKind == "CROSS")
-                {
-                    if (anyRightRenamed)
-                    {
-                        joinLazy = joinLazy.Map(df => RenameColumnsNonMutating(df, rightPhysMap));
-                    }
-
-                    currentLazy = currentLazy.Join(joinLazy, on: "", JoinType.Cross);
-                    orderedPhysicalCols.AddRange(rightPhysOrdered);
-                }
-                else if (joinKind == "RIGHT")
-                {
-                    // Swap operands: joinLazy.Join(currentLazy, Left) preserves all RIGHT rows.
-                    // Copy both keys onto a temporary unique join key so neither side's real key column is coalesced/lost.
-                    string tempJoinKey = AllocateUniqueTempJoinKey(usedPhysicalCols, joinHop);
-                    currentLazy = currentLazy.Map(df => AddCopiedKeyColumn(df, leftKeyPhys!, tempJoinKey));
-                    joinLazy = joinLazy.Map(df => PrepareJoinedRightFrame(df, rightPhysMap, rightKeyOrig!, tempJoinKey));
-
-                    currentLazy = joinLazy.Join(currentLazy, on: tempJoinKey, JoinType.Left);
-
-                    orderedPhysicalCols.AddRange(rightPhysOrdered);
-                    currentLazy = currentLazy.Select(orderedPhysicalCols.Select(Expr.Col).ToArray());
-                }
-                else if (joinKind == "FULL")
-                {
-                    string tempJoinKey = AllocateUniqueTempJoinKey(usedPhysicalCols, joinHop);
-                    currentLazy = currentLazy.Map(df => AddCopiedKeyColumn(df, leftKeyPhys!, tempJoinKey));
-                    joinLazy = joinLazy.Map(df => PrepareJoinedRightFrame(df, rightPhysMap, rightKeyOrig!, tempJoinKey));
-
-                    currentLazy = currentLazy.Join(joinLazy, on: tempJoinKey, JoinType.Outer);
-
-                    orderedPhysicalCols.AddRange(rightPhysOrdered);
-                    currentLazy = currentLazy.Select(orderedPhysicalCols.Select(Expr.Col).ToArray());
-                }
-                else
-                {
-                    // INNER or LEFT: leftKeyPhys is preserved on the left side; rightKeyOrig is preserved under rightPhysMap[rightKeyOrig]
-                    // while a non-mutating copy named leftKeyPhys serves as the join key on the right side (coalesced/dropped by Polaris Join).
-                    joinLazy = joinLazy.Map(df => PrepareJoinedRightFrame(df, rightPhysMap, rightKeyOrig!, leftKeyPhys!));
-
-                    var jt = joinKind == "LEFT" ? JoinType.Left : JoinType.Inner;
-                    currentLazy = currentLazy.Join(joinLazy, on: leftKeyPhys!, jt);
                     orderedPhysicalCols.AddRange(rightPhysOrdered);
                 }
             }
 
-            // 3. Process WHERE clause (recursive async subquery pre-pass handling EXISTS, OR EXISTS, multi-key correlations, IN/NOT IN, scalar subqueries)
-            var subqueryCounter = new SubqueryCounter();
-            if (select.Where != null)
+            // Preserve original SQL FROM/JOIN order in activeTables for SELECT * and unprefixed ambiguity resolution
+            var activeTables = activeTablesByOrigIdx.ToList();
+
+            // 4. Process remaining WHERE clause
+            if (remainingWhere != null)
             {
                 var (rewrittenWhere, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
-                    select.Where,
+                    remainingWhere,
                     activeTables,
                     currentLazy,
                     inserted,
                     deleted,
                     materializedSubqueries,
-                    subqueryCounter).ConfigureAwait(false);
+                    subqueryCounter,
+                    cteScope,
+                    options).ConfigureAwait(false);
 
                 if (updatedLazy != null)
                 {
                     currentLazy = updatedLazy;
                 }
 
+                (rewrittenWhere, currentLazy) = await MaterializeColumnarExpressionsAsync(
+                    rewrittenWhere,
+                    activeTables,
+                    currentLazy,
+                    inserted,
+                    deleted,
+                    materializedSubqueries,
+                    subqueryCounter,
+                    cteScope,
+                    options).ConfigureAwait(false);
+
                 var predicate = CompileExpression(rewrittenWhere, activeTables, false, inserted, deleted, materializedSubqueries);
                 currentLazy = currentLazy.Filter(predicate);
             }
 
-            // Pre-materialize any subqueries in SELECT projections or HAVING
+            // Pre-materialize any subqueries in SELECT projections, HAVING, or ORDER BY
             var materializedProjections = new List<SelectItem>(select.Projections.Count);
             foreach (var proj in select.Projections)
             {
@@ -230,7 +358,9 @@ namespace Glacier.Sql.Engine
                     inserted,
                     deleted,
                     materializedSubqueries,
-                    subqueryCounter).ConfigureAwait(false);
+                    subqueryCounter,
+                    cteScope,
+                    options).ConfigureAwait(false);
                 if (updatedLazy != null) currentLazy = updatedLazy;
                 materializedProjections.Add(new SelectItem(rewrittenExpr, proj.Alias));
             }
@@ -245,7 +375,9 @@ namespace Glacier.Sql.Engine
                     inserted,
                     deleted,
                     materializedSubqueries,
-                    subqueryCounter).ConfigureAwait(false);
+                    subqueryCounter,
+                    cteScope,
+                    options).ConfigureAwait(false);
                 if (updatedLazy != null) currentLazy = updatedLazy;
                 materializedHaving = rewrittenHaving;
             }
@@ -260,12 +392,14 @@ namespace Glacier.Sql.Engine
                     inserted,
                     deleted,
                     materializedSubqueries,
-                    subqueryCounter).ConfigureAwait(false);
+                    subqueryCounter,
+                    cteScope,
+                    options).ConfigureAwait(false);
                 if (updatedLazy != null) currentLazy = updatedLazy;
                 materializedOrderBy.Add(new SqlOrderBy(rewrittenOrderExpr, order.Descending));
             }
 
-            // 4. Process Grouping, Aggregations, HAVING, ORDER BY, and Final Projections
+            // 5. Process Grouping, Aggregations, HAVING, Windows, ORDER BY, and Final Projections
             bool isAggregateQuery = select.GroupBy.Count > 0 ||
                                     materializedProjections.Any(p => HasAggregateFunction(p.Expression)) ||
                                     (materializedHaving != null && HasAggregateFunction(materializedHaving));
@@ -304,7 +438,15 @@ namespace Glacier.Sql.Engine
                 var aggProjections = new List<Expr>(extractedAggs.Count);
                 foreach (var (_, call, tempAlias) in extractedAggs)
                 {
-                    var compiledAgg = CompileExpression(call, activeTables, isAggregating: true, inserted, deleted, materializedSubqueries, isGrouped: isGrouped);
+                    SqlFunctionCall evalCall = call;
+                    if (call.Arguments.Count == 1 && RequiresColumnarEval(call.Arguments[0]))
+                    {
+                        var (rewrittenArg, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                            call.Arguments[0], activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        currentLazy = nextLazy;
+                        evalCall = new SqlFunctionCall(call.FunctionName, new List<SqlExpression> { rewrittenArg });
+                    }
+                    var compiledAgg = CompileExpression(evalCall, activeTables, isAggregating: true, inserted, deleted, materializedSubqueries, isGrouped: isGrouped);
                     aggProjections.Add(compiledAgg.Alias(tempAlias));
                 }
 
@@ -312,7 +454,7 @@ namespace Glacier.Sql.Engine
                 {
                     currentLazy = currentLazy.GroupBy(groupColumns).Agg(aggProjections.ToArray());
                 }
-                else if (materializedHaving != null || materializedOrderBy.Count > 0)
+                else if (materializedHaving != null || materializedOrderBy.Count > 0 || materializedProjections.Any(p => ContainsWindowExpression(p.Expression)))
                 {
                     var globalAggDf = await currentLazy.Select(aggProjections.ToArray()).Collect().ConfigureAwait(false);
                     currentLazy = globalAggDf.Lazy();
@@ -320,6 +462,57 @@ namespace Glacier.Sql.Engine
                 else
                 {
                     currentLazy = currentLazy.Select(aggProjections.ToArray());
+                }
+
+                var preWindowAliasExprMap = new Dictionary<string, Expr>(StringComparer.OrdinalIgnoreCase);
+                foreach (var proj in materializedProjections)
+                {
+                    if (!ContainsWindowExpression(proj.Expression) && !RequiresColumnarEval(proj.Expression))
+                    {
+                        var prePostExpr = CompilePostAggregateExpression(proj.Expression, activeTables, keyToTempAlias, aliasExprMap: null, groupColumnsSet, inserted, deleted, materializedSubqueries);
+                        if (proj.Alias != null)
+                        {
+                            preWindowAliasExprMap[proj.Alias] = prePostExpr;
+                        }
+                        else if (proj.Expression is SqlColumnRef unaliasedRef)
+                        {
+                            string resolved = ResolveColumnName(unaliasedRef, activeTables);
+                            preWindowAliasExprMap[unaliasedRef.ColumnName] = Expr.Col(resolved);
+                        }
+                    }
+                }
+
+                // HAVING evaluated BEFORE window functions and final projections (supports SELECT aliases)
+                if (materializedHaving != null)
+                {
+                    if (RequiresColumnarEval(materializedHaving))
+                    {
+                        var rewrittenHaving = RewriteAggregatesToTempCols(materializedHaving, keyToTempAlias, activeTables);
+                        var (matHaving, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                            rewrittenHaving, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        currentLazy = nextLazy.Filter(CompileExpression(matHaving, activeTables, false, inserted, deleted, materializedSubqueries));
+                    }
+                    else
+                    {
+                        var havingPredicate = CompilePostAggregateExpression(materializedHaving, activeTables, keyToTempAlias, preWindowAliasExprMap, groupColumnsSet, inserted, deleted, materializedSubqueries);
+                        currentLazy = currentLazy.Filter(havingPredicate);
+                    }
+                }
+
+                (currentLazy, materializedProjections, materializedOrderBy) = await MaterializeWindowExpressionsAsync(
+                    currentLazy, materializedProjections, materializedOrderBy, activeTables, keyToTempAlias, null, inserted, deleted, materializedSubqueries, cteScope, options).ConfigureAwait(false);
+
+                for (int i = 0; i < materializedProjections.Count; i++)
+                {
+                    var p = materializedProjections[i];
+                    if (RequiresColumnarEval(p.Expression))
+                    {
+                        var rewrittenProj = RewriteAggregatesToTempCols(p.Expression, keyToTempAlias, activeTables);
+                        var (matProj, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                            rewrittenProj, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        currentLazy = nextLazy;
+                        materializedProjections[i] = new SelectItem(matProj, p.Alias);
+                    }
                 }
 
                 var finalProjections = new List<Expr>(materializedProjections.Count);
@@ -342,7 +535,12 @@ namespace Glacier.Sql.Engine
                         }
                         else if (proj.Expression is SqlColumnRef groupedRef)
                         {
-                            aliasDirectColMap[proj.Alias] = ResolveColumnName(groupedRef, activeTables);
+                            if (groupedRef.Prefix == null && groupedRef.ColumnName.StartsWith("__win_", StringComparison.Ordinal))
+                                aliasDirectColMap[proj.Alias] = groupedRef.ColumnName;
+                            else if (groupedRef.Prefix == null && groupedRef.ColumnName.StartsWith("__expr_", StringComparison.Ordinal))
+                                aliasDirectColMap[proj.Alias] = groupedRef.ColumnName;
+                            else
+                                aliasDirectColMap[proj.Alias] = ResolveColumnName(groupedRef, activeTables);
                         }
                     }
                     else if (proj.Expression is SqlColumnRef unaliasedRef)
@@ -351,13 +549,6 @@ namespace Glacier.Sql.Engine
                         aliasExprMap[unaliasedRef.ColumnName] = Expr.Col(resolved);
                         aliasDirectColMap[unaliasedRef.ColumnName] = resolved;
                     }
-                }
-
-                // 5a. HAVING on grouped/aggregated frame (before stripping helper __agg_* columns)
-                if (materializedHaving != null)
-                {
-                    var havingPredicate = CompilePostAggregateExpression(materializedHaving, activeTables, keyToTempAlias, aliasExprMap, groupColumnsSet, inserted, deleted, materializedSubqueries);
-                    currentLazy = currentLazy.Filter(havingPredicate);
                 }
 
                 // 6a. ORDER BY on grouped/aggregated frame
@@ -383,6 +574,10 @@ namespace Glacier.Sql.Engine
                                 string helperSort = $"__sort_{i}";
                                 extraSortCols.Add(computedAliasExpr.Alias(helperSort));
                                 sortCols.Add(helperSort);
+                            }
+                            else if (orderCol.Prefix == null && (orderCol.ColumnName.StartsWith("__win_", StringComparison.Ordinal) || orderCol.ColumnName.StartsWith("__expr_", StringComparison.Ordinal)))
+                            {
+                                sortCols.Add(orderCol.ColumnName);
                             }
                             else
                             {
@@ -422,6 +617,21 @@ namespace Glacier.Sql.Engine
             else
             {
                 // Standard query (no grouping or aggregation)
+                (currentLazy, materializedProjections, materializedOrderBy) = await MaterializeWindowExpressionsAsync(
+                    currentLazy, materializedProjections, materializedOrderBy, activeTables, null, null, inserted, deleted, materializedSubqueries, cteScope, options).ConfigureAwait(false);
+
+                for (int i = 0; i < materializedProjections.Count; i++)
+                {
+                    var p = materializedProjections[i];
+                    if (RequiresColumnarEval(p.Expression))
+                    {
+                        var (matExpr, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                            p.Expression, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        currentLazy = nextLazy;
+                        materializedProjections[i] = new SelectItem(matExpr, p.Alias);
+                    }
+                }
+
                 var projections = new List<Expr>();
                 var aliasExprMap = new Dictionary<string, Expr>(StringComparer.OrdinalIgnoreCase);
                 var aliasDirectColMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -483,14 +693,23 @@ namespace Glacier.Sql.Engine
                     }
                 }
 
-                // 5b. Non-aggregate HAVING evaluated BEFORE final Select projection (supports aliases and unprojected columns)
+                // 5b. Non-aggregate HAVING evaluated BEFORE final Select projection
                 if (materializedHaving != null)
                 {
-                    var havingPredicate = CompileNonAggregateWithAliases(materializedHaving, activeTables, aliasExprMap, inserted, deleted, materializedSubqueries);
-                    currentLazy = currentLazy.Filter(havingPredicate);
+                    if (RequiresColumnarEval(materializedHaving))
+                    {
+                        var (matHaving, nextLazy) = await MaterializeColumnarExpressionsAsync(
+                            materializedHaving, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        currentLazy = nextLazy.Filter(CompileExpression(matHaving, activeTables, false, inserted, deleted, materializedSubqueries));
+                    }
+                    else
+                    {
+                        var havingPredicate = CompileNonAggregateWithAliases(materializedHaving, activeTables, aliasExprMap, inserted, deleted, materializedSubqueries);
+                        currentLazy = currentLazy.Filter(havingPredicate);
+                    }
                 }
 
-                // 6b. Non-aggregate ORDER BY evaluated BEFORE final Select projection (supports expressions & aliases while rejecting unprojected bare columns)
+                // 6b. Non-aggregate ORDER BY evaluated BEFORE final Select projection
                 if (materializedOrderBy.Count > 0)
                 {
                     var sortCols = new List<string>(materializedOrderBy.Count);
@@ -514,6 +733,10 @@ namespace Glacier.Sql.Engine
                                 extraSortCols.Add(aliasedSortExpr.Alias(helperSort));
                                 sortCols.Add(helperSort);
                             }
+                            else if (col.Prefix == null && (col.ColumnName.StartsWith("__win_", StringComparison.Ordinal) || col.ColumnName.StartsWith("__expr_", StringComparison.Ordinal)))
+                            {
+                                sortCols.Add(col.ColumnName);
+                            }
                             else
                             {
                                 string resolvedCol = ResolveColumnName(col, activeTables);
@@ -523,6 +746,17 @@ namespace Glacier.Sql.Engine
                                 }
                                 sortCols.Add(resolvedCol);
                             }
+                        }
+                        else if (RequiresColumnarEval(order.Expression))
+                        {
+                            var df = await currentLazy.Collect().ConfigureAwait(false);
+                            string helperSort = $"__sort_{i}";
+                            var sortSeries = EvaluateSqlExpressionOnDataFrame(df, order.Expression, helperSort, activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            var cols = new List<ISeries>(df.Columns.Count + 1);
+                            cols.AddRange(df.Columns);
+                            cols.Add(sortSeries);
+                            currentLazy = new DataFrame(cols).Lazy();
+                            sortCols.Add(helperSort);
                         }
                         else
                         {
@@ -545,16 +779,90 @@ namespace Glacier.Sql.Engine
                 currentLazy = currentLazy.Select(projections.ToArray());
             }
 
-            // 7. Process TOP clause (Limit)
-            if (select.Top.HasValue)
+            // 6c. SELECT DISTINCT
+            if (select.IsDistinct)
             {
-                currentLazy = currentLazy.Limit(select.Top.Value);
+                var preDistinctDf = await currentLazy.Collect().ConfigureAwait(false);
+                var seen = new HashSet<CorrelationKey>();
+                currentLazy = FilterNewDistinctRows(preDistinctDf, seen).Lazy();
             }
 
-            return currentLazy;
+            // 7. Process TOP / LIMIT / OFFSET / FETCH
+            return ApplyOffsetAndLimit(currentLazy, select);
         }
 
-        private async Task<(TableMetadata Metadata, LazyFrame Frame)> ResolveTableSourceAsync(string tableName, DataFrame? inserted, DataFrame? deleted, bool isJoinedTable)
+        private static string GetTableRefLogicalName(SqlTableRef tableRef, TableMetadata resolvedMeta)
+        {
+            return tableRef switch
+            {
+                SqlTableSource ts => ts.TableName,
+                SqlDerivedTableSource ds => ds.Alias ?? resolvedMeta.TableName,
+                SqlFileTableSource fs => fs.Alias ?? resolvedMeta.TableName,
+                _ => resolvedMeta.TableName
+            };
+        }
+
+        private static string? GetTableRefAlias(SqlTableRef tableRef)
+        {
+            return tableRef switch
+            {
+                SqlTableSource ts => ts.Alias,
+                SqlDerivedTableSource ds => ds.Alias,
+                SqlFileTableSource fs => fs.Alias,
+                _ => null
+            };
+        }
+
+        private SqlExpression RewriteAggregatesToTempCols(
+            SqlExpression expr,
+            Dictionary<string, string> keyToTempAlias,
+            List<ActiveTableInfo> activeTables)
+        {
+            return expr switch
+            {
+                SqlFunctionCall call when IsAggregateFunction(call) =>
+                    new SqlColumnRef(keyToTempAlias[GetAggregateCanonicalKey(call, activeTables)]),
+                SqlFunctionCall call =>
+                    new SqlFunctionCall(call.FunctionName, call.Arguments.Select(a => RewriteAggregatesToTempCols(a, keyToTempAlias, activeTables)).ToList()),
+                SqlBinaryExpression b =>
+                    new SqlBinaryExpression(RewriteAggregatesToTempCols(b.Left, keyToTempAlias, activeTables), b.Operator, RewriteAggregatesToTempCols(b.Right, keyToTempAlias, activeTables)),
+                SqlUnaryExpression u =>
+                    new SqlUnaryExpression(u.Operator, RewriteAggregatesToTempCols(u.Operand, keyToTempAlias, activeTables)),
+                SqlCaseExpression c =>
+                    new SqlCaseExpression(
+                        c.InputExpression != null ? RewriteAggregatesToTempCols(c.InputExpression, keyToTempAlias, activeTables) : null,
+                        c.WhenClauses.Select(w => new SqlCaseWhen(
+                            RewriteAggregatesToTempCols(w.Condition, keyToTempAlias, activeTables),
+                            RewriteAggregatesToTempCols(w.Result, keyToTempAlias, activeTables))).ToList(),
+                        c.ElseExpression != null ? RewriteAggregatesToTempCols(c.ElseExpression, keyToTempAlias, activeTables) : null),
+                SqlCastExpression cast =>
+                    new SqlCastExpression(RewriteAggregatesToTempCols(cast.Expression, keyToTempAlias, activeTables), cast.TargetType, cast.TryCast),
+                SqlBetweenExpression btw =>
+                    new SqlBetweenExpression(
+                        RewriteAggregatesToTempCols(btw.Expression, keyToTempAlias, activeTables),
+                        RewriteAggregatesToTempCols(btw.Low, keyToTempAlias, activeTables),
+                        RewriteAggregatesToTempCols(btw.High, keyToTempAlias, activeTables),
+                        btw.Negated),
+                SqlLikeExpression lk =>
+                    new SqlLikeExpression(
+                        RewriteAggregatesToTempCols(lk.Expression, keyToTempAlias, activeTables),
+                        RewriteAggregatesToTempCols(lk.Pattern, keyToTempAlias, activeTables),
+                        lk.EscapeChar,
+                        lk.Negated),
+                _ => expr
+            };
+        }
+
+        private Task<(TableMetadata Metadata, LazyFrame Frame)> ResolveTableSourceAsync(string tableName, DataFrame? inserted, DataFrame? deleted, bool isJoinedTable)
+            => ResolveTableSourceAsync(tableName, inserted, deleted, isJoinedTable, cteScope: null, options: null);
+
+        private async Task<(TableMetadata Metadata, LazyFrame Frame)> ResolveTableSourceAsync(
+            string tableName,
+            DataFrame? inserted,
+            DataFrame? deleted,
+            bool isJoinedTable,
+            CteScope? cteScope,
+            PlanExecutionOptions? options)
         {
             if (tableName.Equals("inserted", StringComparison.OrdinalIgnoreCase))
             {
@@ -648,7 +956,7 @@ namespace Glacier.Sql.Engine
                     viewSelect = CloneSelectStatement(parsed);
                 }
 
-                var recursiveLazy = await PlanQueryAsync(viewSelect, inserted, deleted).ConfigureAwait(false);
+                var recursiveLazy = await PlanQueryInternalAsync(viewSelect, inserted, deleted, cteScope, options).ConfigureAwait(false);
                 if (cachedSchema == null || inserted != null || deleted != null)
                 {
                     var schemaDf = await recursiveLazy.Limit(0).Collect().ConfigureAwait(false);
@@ -694,15 +1002,21 @@ namespace Glacier.Sql.Engine
         {
             var clone = new SelectStatement
             {
+                MaxRecursion = src.MaxRecursion,
+                IsDistinct = src.IsDistinct,
                 Top = src.Top,
+                Offset = src.Offset,
+                Fetch = src.Fetch,
                 From = src.From,
                 Where = src.Where,
                 Having = src.Having
             };
+            clone.WithCtes.AddRange(src.WithCtes);
             clone.Projections.AddRange(src.Projections);
             clone.Joins.AddRange(src.Joins);
             clone.GroupBy.AddRange(src.GroupBy);
             clone.OrderBy.AddRange(src.OrderBy);
+            clone.SetOperations.AddRange(src.SetOperations);
             return clone;
         }
 

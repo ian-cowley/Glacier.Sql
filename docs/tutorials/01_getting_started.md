@@ -47,20 +47,29 @@ await engine.ExecuteAsync("""
     """, ctx);
 ```
 
-## Step 3: Query, Checkpoint, and Inspect Results
+## Step 3: Query, Window Analytics, Prepared Statements & Checkpoint
 
-Query the committed table and flush dirty snapshots to `.ipc` files with `Checkpoint()`:
+Query the committed table using analytical window functions or prepared parameters, and flush dirty snapshots to `.ipc` files with `Checkpoint()`:
 
 ```csharp
-ExecuteResult result = await engine.ExecuteAsync(
-    "SELECT customer, total FROM orders WHERE total > 100 ORDER BY total DESC;",
-    ctx);
+ExecuteResult result = await engine.ExecuteAsync("""
+    SELECT
+        customer,
+        total,
+        RANK() OVER (ORDER BY total DESC) AS spend_rank,
+        CASE WHEN total >= 100 THEN 'Priority' ELSE 'Standard' END AS tier
+    FROM orders
+    ORDER BY spend_rank ASC;
+    """, ctx);
 
 if (result.Success && result.DataFrame is not null)
 {
     Console.WriteLine($"Matched {result.DataFrame.RowCount} row(s).");
     Console.WriteLine(result.DataFrame);
 }
+
+PreparedSqlStatement lookup = engine.Prepare("SELECT customer, total FROM orders WHERE total >= @minTotal;");
+ExecuteResult highValue = await lookup.ExecuteAsync(ctx, new Dictionary<string, object?> { ["minTotal"] = 100.0 });
 
 catalog.Checkpoint();
 ```
@@ -69,6 +78,6 @@ Run `dotnet run -c Release`, or run the bundled sample (`dotnet run --project sa
 
 ## Next Steps
 
-- Read the [SQL & API Manual](../manual.md) for joins, subqueries, views, and `AFTER` / `INSTEAD OF` triggers.
+- Read the [SQL & API Manual](../manual.md) for CTEs, window functions, set operations, range joins, direct Parquet/CSV/IPC file queries, views, and `AFTER` / `INSTEAD OF` triggers.
 - Connect an AI client to `Glacier.Sql.Host` using the [MCP Server Setup](../mcp.md) guide.
 - Check [Architecture](../architecture.md) to see how `QueryPlanner` lowers SQL ASTs into `Glacier.Polaris` `LazyFrame` graphs.

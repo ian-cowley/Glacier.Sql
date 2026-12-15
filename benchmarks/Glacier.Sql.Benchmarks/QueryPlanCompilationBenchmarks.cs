@@ -19,8 +19,14 @@ public class QueryPlanCompilationBenchmarks
     private SelectStatement _simpleSelectAst = null!;
     private SelectStatement _complexJoinAst = null!;
     private SelectStatement _aggregateGroupByAst = null!;
+    private SelectStatement _v2CteWindowAst = null!;
+    private SelectStatement _v2ReorderedJoinAst = null!;
     private SqlExpression _scalarExpr = null!;
     private SqlExpression _predicateExpr = null!;
+
+    private SqlEngine _engine = null!;
+    private Engine.ExecutionContext _context = null!;
+    private PreparedSqlStatement _preparedSelect = null!;
 
     [GlobalSetup]
     public void Setup()
@@ -76,6 +82,27 @@ public class QueryPlanCompilationBenchmarks
         // Pre-parse expressions
         _scalarExpr = new TSqlParser(new SqlLexer("(salary * 1.1) + 500.0").Tokenize()).ParseExpression(0);
         _predicateExpr = new TSqlParser(new SqlLexer("salary > 50000 AND status = 'ACTIVE'").Tokenize()).ParseExpression(0);
+
+        const string v2CteWindow =
+            "WITH dept_stats AS (SELECT dept_id, SUM(salary) AS total_sal FROM Employees GROUP BY dept_id) " +
+            "SELECT e.id, ROW_NUMBER() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS rn " +
+            "FROM Employees e INNER JOIN dept_stats d ON e.dept_id = d.dept_id;";
+        _v2CteWindowAst = (SelectStatement)new TSqlParser(new SqlLexer(v2CteWindow).Tokenize()).Parse();
+
+        const string v2ReorderedJoin =
+            "SELECT s.id, e.name, d.dept_name FROM Sales s " +
+            "INNER JOIN Employees e ON s.emp_id = e.id " +
+            "INNER JOIN Departments d ON e.dept_id = d.id " +
+            "WHERE d.dept_name = 'Eng';";
+        _v2ReorderedJoinAst = (SelectStatement)new TSqlParser(new SqlLexer(v2ReorderedJoin).Tokenize()).Parse();
+
+        _engine = new SqlEngine(_catalog);
+        _context = new Engine.ExecutionContext(_catalog);
+        var empRows = string.Join(",", System.Linq.Enumerable.Range(1, 200).Select(i => $"({i}, 'Emp{i}', {40000.0 + i * 250}, {(i % 5) + 1}, 'ACTIVE')"));
+        _engine.ExecuteAsync($"INSERT INTO Employees VALUES {empRows}", _context).GetAwaiter().GetResult();
+        _engine.ExecuteAsync("INSERT INTO Departments VALUES (1,'Eng'),(2,'Sales'),(3,'Ops'),(4,'Fin'),(5,'HR')", _context).GetAwaiter().GetResult();
+
+        _preparedSelect = _engine.Prepare("SELECT id, name, salary FROM Employees WHERE dept_id = @dept AND salary >= @minSal;");
     }
 
     [GlobalCleanup]
@@ -115,5 +142,42 @@ public class QueryPlanCompilationBenchmarks
     public Expr CompilePredicateExpression()
     {
         return _planner.CompileExpression(_predicateExpr, "Employees");
+    }
+
+    [Benchmark]
+    public LazyFrame PlanV2CteWindow()
+    {
+        return _planner.PlanQuery(_v2CteWindowAst);
+    }
+
+    [Benchmark]
+    public LazyFrame PlanV2CostReorderedJoin()
+    {
+        return _planner.PlanQuery(_v2ReorderedJoinAst);
+    }
+
+    [Benchmark]
+    public int ExecuteV2WindowPartition()
+    {
+        var res = _engine.ExecuteAsync(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rn, SUM(salary) OVER (PARTITION BY dept_id ORDER BY id ASC) AS run_sal FROM Employees;",
+            _context).GetAwaiter().GetResult();
+        return res.DataFrame!.RowCount;
+    }
+
+    [Benchmark]
+    public int ExecuteV2PreparedStatement()
+    {
+        var res = _preparedSelect.ExecuteAsync(_context, new Dictionary<string, object?> { ["dept"] = 1, ["minSal"] = 50000.0 }).GetAwaiter().GetResult();
+        return res.DataFrame!.RowCount;
+    }
+
+    [Benchmark]
+    public int ExecuteV2SetOperation()
+    {
+        var res = _engine.ExecuteAsync(
+            "SELECT id, name FROM Employees WHERE dept_id = 1 UNION SELECT id, name FROM Employees WHERE dept_id = 2;",
+            _context).GetAwaiter().GetResult();
+        return res.DataFrame!.RowCount;
     }
 }
