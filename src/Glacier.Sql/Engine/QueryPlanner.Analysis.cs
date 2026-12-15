@@ -87,7 +87,11 @@ namespace Glacier.Sql.Engine
 
         private string ResolveColumnName(SqlColumnRef colRef, List<ActiveTableInfo> activeTables)
         {
-            if (colRef.Prefix == null && colRef.ColumnName.StartsWith("__subq_", StringComparison.Ordinal))
+            if (colRef.Prefix == null &&
+                (colRef.ColumnName.StartsWith("__subq_", StringComparison.Ordinal) ||
+                 colRef.ColumnName.StartsWith("__win_", StringComparison.Ordinal) ||
+                 colRef.ColumnName.StartsWith("__expr_", StringComparison.Ordinal) ||
+                 colRef.ColumnName.StartsWith("__agg_", StringComparison.Ordinal)))
             {
                 return colRef.ColumnName;
             }
@@ -179,7 +183,7 @@ namespace Glacier.Sql.Engine
             return (ResolveColumnName(leftCol, leftTables), ResolveColumnName(rightCol, rightTables));
         }
 
-        private async Task<(SqlExpression RewrittenExpr, LazyFrame? UpdatedLazy)> MaterializeSubqueriesInExpressionAsync(
+        private Task<(SqlExpression RewrittenExpr, LazyFrame? UpdatedLazy)> MaterializeSubqueriesInExpressionAsync(
             SqlExpression expr,
             List<ActiveTableInfo>? activeTables,
             LazyFrame? currentLazy,
@@ -187,13 +191,25 @@ namespace Glacier.Sql.Engine
             DataFrame? deleted,
             Dictionary<object, object?> materializedSubqueries,
             SubqueryCounter subqueryCounter)
+            => MaterializeSubqueriesInExpressionAsync(expr, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, null, null);
+
+        private async Task<(SqlExpression RewrittenExpr, LazyFrame? UpdatedLazy)> MaterializeSubqueriesInExpressionAsync(
+            SqlExpression expr,
+            List<ActiveTableInfo>? activeTables,
+            LazyFrame? currentLazy,
+            DataFrame? inserted,
+            DataFrame? deleted,
+            Dictionary<object, object?> materializedSubqueries,
+            SubqueryCounter subqueryCounter,
+            CteScope? cteScope,
+            PlanExecutionOptions? options)
         {
             switch (expr)
             {
                 case SqlExistsExpression existsExpr:
                 {
                     var subQuery = CloneSelectStatement(existsExpr.SelectQuery);
-                    var innerActiveTables = GetActiveTablesForSelect(subQuery);
+                    var innerActiveTables = GetActiveTablesForSelect(subQuery, cteScope);
 
                     if (subQuery.Where != null && activeTables != null &&
                         TryRewriteCorrelatedOrExists(subQuery, activeTables, innerActiveTables, out var expandedOrExists) &&
@@ -206,7 +222,9 @@ namespace Glacier.Sql.Engine
                             inserted,
                             deleted,
                             materializedSubqueries,
-                            subqueryCounter).ConfigureAwait(false);
+                            subqueryCounter,
+                            cteScope,
+                            options).ConfigureAwait(false);
                     }
 
                     if (subQuery.Where != null && activeTables != null &&
@@ -221,7 +239,9 @@ namespace Glacier.Sql.Engine
                             inserted,
                             deleted,
                             materializedSubqueries,
-                            subqueryCounter).ConfigureAwait(false);
+                            subqueryCounter,
+                            cteScope,
+                            options).ConfigureAwait(false);
                     }
 
                     var correlations = new List<(SqlColumnRef innerCol, SqlColumnRef outerCol)>();
@@ -240,7 +260,7 @@ namespace Glacier.Sql.Engine
 
                     if (correlations.Count == 0)
                     {
-                        var subLazy = await PlanQueryAsync(subQuery, inserted, deleted).ConfigureAwait(false);
+                        var subLazy = await PlanQueryInternalAsync(subQuery, inserted, deleted, cteScope, options).ConfigureAwait(false);
                         var subDf = await subLazy.Limit(1).Collect().ConfigureAwait(false);
                         return (new SqlLiteral(subDf.RowCount > 0), currentLazy);
                     }
@@ -285,7 +305,7 @@ namespace Glacier.Sql.Engine
                         }
                     }
 
-                    var corrSubLazy = await PlanQueryAsync(subQuery, inserted, deleted).ConfigureAwait(false);
+                    var corrSubLazy = await PlanQueryInternalAsync(subQuery, inserted, deleted, cteScope, options).ConfigureAwait(false);
                     var corrSubDf = await corrSubLazy.Collect().ConfigureAwait(false);
 
                     var innerKeySeries = new ISeries[correlations.Count];
@@ -365,7 +385,7 @@ namespace Glacier.Sql.Engine
 
                 case SqlSubqueryExpression subqueryExpr:
                 {
-                    var subLazy = await PlanQueryAsync(CloneSelectStatement(subqueryExpr.SelectQuery), inserted, deleted).ConfigureAwait(false);
+                    var subLazy = await PlanQueryInternalAsync(CloneSelectStatement(subqueryExpr.SelectQuery), inserted, deleted, cteScope, options).ConfigureAwait(false);
                     var subDf = await subLazy.Limit(1).Collect().ConfigureAwait(false);
                     object? val = null;
                     if (subDf.RowCount > 0 && subDf.Columns.Count > 0)
@@ -382,9 +402,9 @@ namespace Glacier.Sql.Engine
                 case SqlInSubqueryExpression inSubqueryExpr:
                 {
                     var (rewrittenLeft, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
-                        inSubqueryExpr.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                        inSubqueryExpr.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
 
-                    var subLazy = await PlanQueryAsync(CloneSelectStatement(inSubqueryExpr.Subquery), inserted, deleted).ConfigureAwait(false);
+                    var subLazy = await PlanQueryInternalAsync(CloneSelectStatement(inSubqueryExpr.Subquery), inserted, deleted, cteScope, options).ConfigureAwait(false);
                     var subDf = await subLazy.Collect().ConfigureAwait(false);
 
                     var values = new List<object>();
@@ -422,14 +442,14 @@ namespace Glacier.Sql.Engine
                 case SqlInListExpression inListExpr:
                 {
                     var (rewrittenLeft, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
-                        inListExpr.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                        inListExpr.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
 
                     var rewrittenItems = new List<SqlExpression>(inListExpr.List.Count);
                     bool changed = !ReferenceEquals(rewrittenLeft, inListExpr.Left);
                     foreach (var item in inListExpr.List)
                     {
                         var (rewrittenItem, nextLazy) = await MaterializeSubqueriesInExpressionAsync(
-                            item, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                            item, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
                         updatedLazy = nextLazy;
                         if (!ReferenceEquals(rewrittenItem, item)) changed = true;
                         rewrittenItems.Add(rewrittenItem);
@@ -441,9 +461,9 @@ namespace Glacier.Sql.Engine
                 case SqlBinaryExpression binary:
                 {
                     var (rewrittenLeft, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
-                        binary.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                        binary.Left, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
                     var (rewrittenRight, finalLazy) = await MaterializeSubqueriesInExpressionAsync(
-                        binary.Right, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                        binary.Right, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
 
                     if (ReferenceEquals(rewrittenLeft, binary.Left) && ReferenceEquals(rewrittenRight, binary.Right))
                     {
@@ -455,7 +475,7 @@ namespace Glacier.Sql.Engine
                 case SqlUnaryExpression unary:
                 {
                     var (rewrittenOperand, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
-                        unary.Operand, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                        unary.Operand, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
                     if (ReferenceEquals(rewrittenOperand, unary.Operand))
                     {
                         return (unary, updatedLazy);
@@ -471,12 +491,66 @@ namespace Glacier.Sql.Engine
                     foreach (var arg in fn.Arguments)
                     {
                         var (rewrittenArg, nextLazy) = await MaterializeSubqueriesInExpressionAsync(
-                            arg, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter).ConfigureAwait(false);
+                            arg, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
                         updatedLazy = nextLazy;
                         if (!ReferenceEquals(rewrittenArg, arg)) changed = true;
                         newArgs.Add(rewrittenArg);
                     }
                     return (changed ? new SqlFunctionCall(fn.FunctionName, newArgs) : fn, updatedLazy);
+                }
+
+                case SqlCaseExpression caseExpr:
+                {
+                    var updatedLazy = currentLazy;
+                    SqlExpression? newInput = null;
+                    bool changed = false;
+                    if (caseExpr.InputExpression != null)
+                    {
+                        (newInput, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
+                            caseExpr.InputExpression, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        if (!ReferenceEquals(newInput, caseExpr.InputExpression)) changed = true;
+                    }
+                    var newWhens = new List<SqlCaseWhen>(caseExpr.WhenClauses.Count);
+                    foreach (var w in caseExpr.WhenClauses)
+                    {
+                        var (rc, l1) = await MaterializeSubqueriesInExpressionAsync(w.Condition, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        var (rr, l2) = await MaterializeSubqueriesInExpressionAsync(w.Result, activeTables, l1, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        updatedLazy = l2;
+                        if (!ReferenceEquals(rc, w.Condition) || !ReferenceEquals(rr, w.Result)) changed = true;
+                        newWhens.Add(new SqlCaseWhen(rc, rr));
+                    }
+                    SqlExpression? newElse = null;
+                    if (caseExpr.ElseExpression != null)
+                    {
+                        (newElse, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
+                            caseExpr.ElseExpression, activeTables, updatedLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                        if (!ReferenceEquals(newElse, caseExpr.ElseExpression)) changed = true;
+                    }
+                    return (changed ? new SqlCaseExpression(newInput, newWhens, newElse) : caseExpr, updatedLazy);
+                }
+
+                case SqlCastExpression castExpr:
+                {
+                    var (inner, updatedLazy) = await MaterializeSubqueriesInExpressionAsync(
+                        castExpr.Expression, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    return (ReferenceEquals(inner, castExpr.Expression) ? castExpr : new SqlCastExpression(inner, castExpr.TargetType, castExpr.TryCast), updatedLazy);
+                }
+
+                case SqlBetweenExpression btw:
+                {
+                    var (v, l1) = await MaterializeSubqueriesInExpressionAsync(btw.Expression, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    var (lo, l2) = await MaterializeSubqueriesInExpressionAsync(btw.Low, activeTables, l1, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    var (hi, l3) = await MaterializeSubqueriesInExpressionAsync(btw.High, activeTables, l2, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    bool changed = !ReferenceEquals(v, btw.Expression) || !ReferenceEquals(lo, btw.Low) || !ReferenceEquals(hi, btw.High);
+                    return (changed ? new SqlBetweenExpression(v, lo, hi, btw.Negated) : btw, l3);
+                }
+
+                case SqlLikeExpression lk:
+                {
+                    var (l, l1) = await MaterializeSubqueriesInExpressionAsync(lk.Expression, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    var (p, l2) = await MaterializeSubqueriesInExpressionAsync(lk.Pattern, activeTables, l1, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                    bool changed = !ReferenceEquals(l, lk.Expression) || !ReferenceEquals(p, lk.Pattern);
+                    return (changed ? new SqlLikeExpression(l, p, lk.EscapeChar, lk.Negated) : lk, l2);
                 }
 
                 default:
@@ -489,10 +563,10 @@ namespace Glacier.Sql.Engine
             var type = col.DataType;
             string className = col.GetType().Name;
             if (className.Contains("Int32") || type == typeof(int)) return "INT";
+            if (className.Contains("Int64") || type == typeof(long)) return "BIGINT";
             if (className.Contains("Float64") || className.Contains("Double") || type == typeof(double)) return "FLOAT";
             if (className.Contains("Boolean") || className.Contains("Bool") || type == typeof(bool)) return "BIT";
             if (className.Contains("Time") || className.Contains("Date") || className.Contains("DateTime")) return "DATETIME";
-            if (className.Contains("Int64") || type == typeof(long)) return "INT";
             return "VARCHAR";
         }
 
@@ -507,6 +581,10 @@ namespace Glacier.Sql.Engine
                 if (className.Contains("Int32") || type == typeof(int))
                 {
                     sqlDataType = "INT";
+                }
+                else if (className.Contains("Int64") || type == typeof(long))
+                {
+                    sqlDataType = "BIGINT";
                 }
                 else if (className.Contains("Float64") || className.Contains("Double") || type == typeof(double))
                 {
@@ -536,23 +614,27 @@ namespace Glacier.Sql.Engine
             };
         }
 
-        private List<ActiveTableInfo> GetActiveTablesForSelect(SelectStatement select)
+        private List<ActiveTableInfo> GetActiveTablesForSelect(SelectStatement select, CteScope? cteScope = null)
         {
             var active = new List<ActiveTableInfo>();
             if (select.From is SqlTableSource source)
             {
-                TableMetadata? meta = ResolveMetadataForCorrelation(source.TableName);
+                TableMetadata? meta = ResolveMetadataForCorrelation(source.TableName, cteScope);
                 if (meta != null)
                 {
                     active.Add(CreateIdentityActiveTable(source.TableName, source.Alias, meta));
                 }
+            }
+            else if (select.From is SqlDerivedTableSource derived)
+            {
+                active.Add(CreateIdentityActiveTable(derived.Alias ?? "__derived", derived.Alias, new TableMetadata { TableName = derived.Alias ?? "__derived", Columns = new() }));
             }
 
             foreach (var join in select.Joins)
             {
                 if (join.Table is SqlTableSource joinSource)
                 {
-                    TableMetadata? meta = ResolveMetadataForCorrelation(joinSource.TableName);
+                    TableMetadata? meta = ResolveMetadataForCorrelation(joinSource.TableName, cteScope);
                     if (meta != null)
                     {
                         active.Add(CreateIdentityActiveTable(joinSource.TableName, joinSource.Alias, meta));
@@ -563,8 +645,12 @@ namespace Glacier.Sql.Engine
             return active;
         }
 
-        private TableMetadata? ResolveMetadataForCorrelation(string tableName)
+        private TableMetadata? ResolveMetadataForCorrelation(string tableName, CteScope? cteScope = null)
         {
+            if (cteScope != null && cteScope.TryGet(tableName, out var cteEntry) && cteEntry != null)
+            {
+                return cteEntry.Metadata;
+            }
             if (tableName.Equals("inserted", StringComparison.OrdinalIgnoreCase))
             {
                 return new TableMetadata { TableName = "inserted", Columns = new() };

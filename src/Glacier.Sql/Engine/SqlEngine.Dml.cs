@@ -134,6 +134,18 @@ namespace Glacier.Sql.Engine
                         return Convert.ToString(left, CultureInfo.InvariantCulture) + Convert.ToString(right, CultureInfo.InvariantCulture);
                     }
 
+                    if (bin.Operator == "%")
+                    {
+                        if ((left is int or long) && (right is int or long))
+                        {
+                            long l = Convert.ToInt64(left, CultureInfo.InvariantCulture);
+                            long r = Convert.ToInt64(right, CultureInfo.InvariantCulture);
+                            long res = l % r;
+                            return res >= int.MinValue && res <= int.MaxValue ? (int)res : res;
+                        }
+                        return Convert.ToDouble(left, CultureInfo.InvariantCulture) % Convert.ToDouble(right, CultureInfo.InvariantCulture);
+                    }
+
                     if ((left is int or long) && (right is int or long))
                     {
                         long l = Convert.ToInt64(left, CultureInfo.InvariantCulture);
@@ -164,9 +176,31 @@ namespace Glacier.Sql.Engine
                 case SqlFunctionCall fn:
                 {
                     string name = fn.FunctionName.ToUpperInvariant();
-                    if (name == "GETDATE")
+                    if (name == "GETDATE" || name == "CURRENT_TIMESTAMP")
                     {
                         return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    }
+                    if (name == "COALESCE")
+                    {
+                        foreach (var aExpr in fn.Arguments)
+                        {
+                            object? val = EvaluateInsertExpression(aExpr);
+                            if (val != null) return val;
+                        }
+                        return null;
+                    }
+                    if (name == "NULLIF" && fn.Arguments.Count == 2)
+                    {
+                        object? lhs = EvaluateInsertExpression(fn.Arguments[0]);
+                        if (lhs == null) return null;
+                        object? rhs = EvaluateInsertExpression(fn.Arguments[1]);
+                        return rhs != null && QueryPlanner.CompareScalarValues(lhs, rhs) == 0 ? null : lhs;
+                    }
+                    if (name == "IIF" && fn.Arguments.Count == 3)
+                    {
+                        object? cond = EvaluateInsertExpression(fn.Arguments[0]);
+                        bool isTrue = cond != null && Convert.ToBoolean(cond, CultureInfo.InvariantCulture);
+                        return EvaluateInsertExpression(fn.Arguments[isTrue ? 1 : 2]);
                     }
 
                     var args = fn.Arguments.Select(EvaluateInsertExpression).ToList();
@@ -185,6 +219,42 @@ namespace Glacier.Sql.Engine
                             Convert.ToInt32(args[1], CultureInfo.InvariantCulture)),
                         _ => throw new NotSupportedException($"Unsupported function '{fn.FunctionName}' in INSERT VALUES.")
                     };
+                }
+
+                case SqlCastExpression cast:
+                {
+                    object? inner = EvaluateInsertExpression(cast.Expression);
+                    if (inner == null) return null;
+                    try
+                    {
+                        return ConvertValue(inner, cast.TargetType);
+                    }
+                    catch when (cast.TryCast)
+                    {
+                        return null;
+                    }
+                }
+
+                case SqlCaseExpression caseExpr:
+                {
+                    object? inputVal = caseExpr.InputExpression != null ? EvaluateInsertExpression(caseExpr.InputExpression) : null;
+                    foreach (var w in caseExpr.WhenClauses)
+                    {
+                        if (caseExpr.InputExpression != null)
+                        {
+                            if (inputVal == null) continue;
+                            object? condVal = EvaluateInsertExpression(w.Condition);
+                            if (condVal != null && QueryPlanner.CompareScalarValues(inputVal, condVal) == 0)
+                                return EvaluateInsertExpression(w.Result);
+                        }
+                        else
+                        {
+                            object? condVal = EvaluateInsertExpression(w.Condition);
+                            if (condVal != null && Convert.ToBoolean(condVal, CultureInfo.InvariantCulture))
+                                return EvaluateInsertExpression(w.Result);
+                        }
+                    }
+                    return caseExpr.ElseExpression != null ? EvaluateInsertExpression(caseExpr.ElseExpression) : null;
                 }
 
                 default:
@@ -250,6 +320,16 @@ namespace Glacier.Sql.Engine
                     {
                         if (evaluatedRows[r, c] == null) s.ValidityMask.SetNull(r);
                         else { s.Memory.Span[r] = (int)evaluatedRows[r, c]!; s.ValidityMask.SetValid(r); }
+                    }
+                    newSeriesList.Add(s);
+                }
+                else if (dt == "BIGINT" || dt == "INT64")
+                {
+                    var s = new Int64Series(col.Name, rowCount);
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        if (evaluatedRows[r, c] == null) s.ValidityMask.SetNull(r);
+                        else { s.Memory.Span[r] = (long)evaluatedRows[r, c]!; s.ValidityMask.SetValid(r); }
                     }
                     newSeriesList.Add(s);
                 }
@@ -384,7 +464,13 @@ namespace Glacier.Sql.Engine
 
             using (await AcquireTableLocksAsync(lockRequests, context))
             {
-                var lazy = await _planner.PlanQueryAsync(select, inserted, deleted).ConfigureAwait(false);
+                var planOptions = new PlanExecutionOptions
+                {
+                    MaxRecursionDepth = context.MaxRecursionDepth,
+                    AllowExternalFileQueries = context.AllowExternalFileQueries,
+                    ExternalFileBaseDirectory = context.ExternalFileBaseDirectory
+                };
+                var lazy = await _planner.PlanQueryAsync(select, inserted, deleted, planOptions).ConfigureAwait(false);
                 var resultDf = await lazy.Collect().ConfigureAwait(false);
                 return ExecuteResult.Query(resultDf);
             }
@@ -447,9 +533,7 @@ namespace Glacier.Sql.Engine
                     }
                     else
                     {
-                        var conditionExpr = _planner.CompileExpression(delete.Where, delete.TableName);
-                        var matchDf = await QueryPlanner.CloneDataFrameShallow(df).Lazy().Select(conditionExpr.Alias("__match")).Collect().ConfigureAwait(false);
-                        var matchCol = (BooleanSeries)matchDf.GetColumn("__match");
+                        var matchCol = await _planner.EvaluateConditionMaskAsync(df, delete.Where, delete.TableName).ConfigureAwait(false);
                         var matchSpan = matchCol.Memory.Span;
                         var matchMask = matchCol.ValidityMask;
 
@@ -584,9 +668,7 @@ namespace Glacier.Sql.Engine
                     }
                     else
                     {
-                        var conditionExpr = _planner.CompileExpression(update.Where, update.TableName);
-                        var matchDf = await QueryPlanner.CloneDataFrameShallow(df).Lazy().Select(conditionExpr.Alias("__match")).Collect().ConfigureAwait(false);
-                        var matchCol = (BooleanSeries)matchDf.GetColumn("__match");
+                        var matchCol = await _planner.EvaluateConditionMaskAsync(df, update.Where, update.TableName).ConfigureAwait(false);
                         var matchSpan = matchCol.Memory.Span;
                         var matchMask = matchCol.ValidityMask;
 
@@ -612,7 +694,7 @@ namespace Glacier.Sql.Engine
                     var updateMap = update.Assignments.ToDictionary(a => a.ColumnName, a => a.Expression, StringComparer.OrdinalIgnoreCase);
 
                     var nullCols = new HashSet<int>();
-                    var insertedProjections = new List<Expr>(meta.Columns.Count);
+                    var insertedProjections = new List<(string OutputName, SqlExpression? SqlExpr, Expr? PolarisExpr)>(meta.Columns.Count);
 
                     for (int c = 0; c < meta.Columns.Count; c++)
                     {
@@ -622,31 +704,29 @@ namespace Glacier.Sql.Engine
                             if (assignExpr is SqlLiteral { Value: null })
                             {
                                 nullCols.Add(c);
-                                insertedProjections.Add(Expr.Col(col.Name).Alias(col.Name));
+                                insertedProjections.Add((col.Name, null, Expr.Col(col.Name)));
                             }
                             else
                             {
-                                Expr valExpr;
                                 string colDt = col.DataType.ToUpperInvariant();
                                 if ((colDt == "BIT" || colDt == "BOOLEAN") && assignExpr is SqlLiteral { Value: int bitLit })
                                 {
-                                    valExpr = Expr.Lit(bitLit != 0);
+                                    insertedProjections.Add((col.Name, null, Expr.Lit(bitLit != 0)));
                                 }
                                 else
                                 {
-                                    valExpr = _planner.CompileExpression(assignExpr, update.TableName);
+                                    insertedProjections.Add((col.Name, assignExpr, null));
                                 }
-                                insertedProjections.Add(valExpr.Alias(col.Name));
                             }
                         }
                         else
                         {
-                            insertedProjections.Add(Expr.Col(col.Name).Alias(col.Name));
+                            insertedProjections.Add((col.Name, null, Expr.Col(col.Name)));
                         }
                     }
 
                     // Compute exact post-update rows from matched pre-update rows BEFORE constraint checks
-                    var projectedInserted = await QueryPlanner.CloneDataFrameShallow(deletedRowsDf).Lazy().Select(insertedProjections.ToArray()).Collect().ConfigureAwait(false);
+                    var projectedInserted = await _planner.EvaluateProjectionsOnDataFrameAsync(deletedRowsDf, insertedProjections, update.TableName).ConfigureAwait(false);
                     var normalizedCols = new List<ISeries>(meta.Columns.Count);
                     for (int c = 0; c < meta.Columns.Count; c++)
                     {
@@ -739,7 +819,13 @@ namespace Glacier.Sql.Engine
                     }
 
                     // 1. Execute SELECT query under acquired table locks
-                    var lazy = await _planner.PlanQueryAsync(insertSelect.SelectQuery, inserted, deleted).ConfigureAwait(false);
+                    var planOptions = new PlanExecutionOptions
+                    {
+                        MaxRecursionDepth = context.MaxRecursionDepth,
+                        AllowExternalFileQueries = context.AllowExternalFileQueries,
+                        ExternalFileBaseDirectory = context.ExternalFileBaseDirectory
+                    };
+                    var lazy = await _planner.PlanQueryAsync(insertSelect.SelectQuery, inserted, deleted, planOptions).ConfigureAwait(false);
                     var selectDf = await lazy.Collect().ConfigureAwait(false);
 
                     if (selectDf.RowCount == 0)

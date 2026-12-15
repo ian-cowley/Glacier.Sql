@@ -57,7 +57,10 @@ catalog.Checkpoint();
 
 | Area | Supported Features | Mechanics |
 | :--- | :--- | :--- |
-| **T-SQL Engine** | DDL, DML, `TOP n`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS JOIN`, `GROUP BY`, `HAVING`, `ORDER BY` | Compiles AST nodes into `Glacier.Polaris` `LazyFrame` plans |
+| **T-SQL Engine** | DDL, DML, `TOP`/`LIMIT`, `OFFSET`/`FETCH`, `DISTINCT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS JOIN`, inequality & range joins, `GROUP BY`, `HAVING`, `ORDER BY` | Cost-based inner-join reordering + predicate pushdown into `Glacier.Polaris` `LazyFrame` plans, plus hybrid equi/range join kernels |
+| **Analytical SQL (v2.0)** | `WITH` & `WITH RECURSIVE` CTEs, window functions (`OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE BETWEEN ...)`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, framed `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`), `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, derived subqueries | Fixed-point CTE evaluator, deterministic partitioned window evaluator, and schema-harmonized set operations |
+| **Expressions & Types** | `INT`, `BIGINT`, `FLOAT`, `BIT`, `VARCHAR`, `DATETIME`; `CASE WHEN`, `COALESCE`, `NULLIF`, `CAST`, `TRY_CAST`, `IIF`, `BETWEEN`, `LIKE`, `%` | Pure Polaris `Expr` compilation with columnar null-safe expression evaluation fallback |
+| **Direct File & Prepared Queries** | `FROM 'path.parquet'` / `'path.csv'` / `'path.ipc'`, `SqlEngine.Prepare(...)`, named (`@p`/`$p`) & positional (`?`) parameters | `LazyFrame.ScanParquet` / `ScanCsv` projection & filter pushdown + immutable thread-safe `SqlParameterBinder` |
 | **Integrity & Automation** | `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, views, `AFTER` / `INSTEAD OF` triggers | Virtual `inserted`/`deleted` DataFrames and recursive view expansion |
 | **Subqueries** | Scalar subqueries, `IN` / `NOT IN` (3-valued `NULL`), correlated `EXISTS` / `NOT EXISTS` | Lowered to semi-/anti-join reductions in `QueryPlanner` |
 | **ACID Durability** | `BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`, `INFORMATION_SCHEMA` | `TableBufferPool` staging + CRC32 `glacier.wal` + atomic `.ipc` checkpoints |
@@ -69,20 +72,23 @@ Measured in `Release` on Windows 11 with an AMD Ryzen AI 9 HX 370 (Zen 5, AVX-51
 
 | Pipeline Stage | Workload | Throughput | Latency | Allocation |
 | :--- | :--- | ---: | ---: | ---: |
-| `SqlLexer.Tokenize` | Simple `SELECT` | 770,402 ops/s | 1.30 us | 1,184.0 B/op |
-| `SqlLexer.Tokenize` | `INSERT` Batch | 2,309,367 ops/s | 0.43 us | 1,808.0 B/op |
-| `TSqlParser.Parse` | Simple `SELECT` AST | 817,643 ops/s | 1.22 us | 640.0 B/op |
-| `TSqlParser.Parse` | Complex `JOIN` AST | 615,680 ops/s | 1.62 us | 1,480.0 B/op |
-| `QueryPlanner.PlanQuery` | Plan `AGG` + `GROUP BY` | 155,558 ops/s | 6.43 us | 11,928.0 B/op |
+| `SqlLexer.Tokenize` | Simple `SELECT` | 802,675 ops/s | 1.25 us | 1,184.0 B/op |
+| `SqlLexer.Tokenize` | v2.0 Analytical (`CTE+Window+CASE`) | 511,599 ops/s | 1.95 us | 7,016.0 B/op |
+| `TSqlParser.Parse` | Simple `SELECT` AST | 885,206 ops/s | 1.13 us | 752.0 B/op |
+| `TSqlParser.Parse` | v2.0 Analytical AST (`CTE+Window`) | 1,018,308 ops/s | 0.98 us | 2,864.0 B/op |
+| `QueryPlanner.PlanQuery` | Plan v2.0 Cost-Reordered 3-Join | 87,302 ops/s | 11.45 us | 37,208.5 B/op |
+| `SqlEngine.ExecuteAsync` | Exec v2.0 Prepared Statement (200 rows) | 55,887 ops/s | 17.89 us | 39,641.0 B/op |
+| `SqlEngine.ExecuteAsync` | Exec v2.0 Window Partition+RunSum (200 rows) | 7,130 ops/s | 140.24 us | 246,608.1 B/op |
 
-Reproduce with `dotnet run --project benchmarks/Glacier.Sql.Benchmarks/Glacier.Sql.Benchmarks.csproj -c Release`, or inspect all 13 measured operations in [Benchmarks](docs/benchmarks.md).
+Reproduce with `dotnet run --project benchmarks/Glacier.Sql.Benchmarks/Glacier.Sql.Benchmarks.csproj -c Release`, or inspect all 20 measured operations in [Benchmarks](docs/benchmarks.md).
 
 ## Go Deeper
 
 - [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — create tables, run transactions, and test crash-safe checkpoints
-- [SQL & API Manual](docs/manual.md) — T-SQL syntax, data types, constraints, joins, triggers, transactions, and C# API
-- [Architecture](docs/architecture.md) — Pratt parser, `QueryPlanner`, `TableBufferPool`, WAL v2 recovery, and `AsyncReaderWriterLock`
+- [SQL & API Manual](docs/manual.md) — T-SQL syntax, CTEs, window functions, set operations, range joins, file queries, prepared statements, and C# API
+- [Architecture](docs/architecture.md) — Pratt parser, cost-based `QueryPlanner`, window & set-op pipelines, `TableBufferPool`, WAL v2 recovery, and `AsyncReaderWriterLock`
 - [MCP Server Setup](docs/mcp.md) — configure `Glacier.Sql.Host` for AI coding tools
+- [v2.0.0 Upgrade Plan](docs/V2_UPGRADE_PLAN.md) — design architecture, cross-repo contracts, and verification gates
 - [Benchmarks](docs/benchmarks.md) and [Changelog](CHANGELOG.md) — Release microbenchmarks and release history
 - [Sample Demo](samples/Glacier.Sql.Demo/Glacier.Sql.Demo.csproj) — runnable `Glacier.Polaris` + T-SQL `GROUP BY` console example
 

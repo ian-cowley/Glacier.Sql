@@ -303,6 +303,9 @@ namespace Glacier.Sql.Engine
         public CatalogManager Catalog { get; }
         public SqlTransaction? ActiveTransaction { get; set; }
         public List<SqlTrigger> Triggers { get; } = new();
+        public int MaxRecursionDepth { get; set; } = 100;
+        public bool AllowExternalFileQueries { get; set; } = true;
+        public string? ExternalFileBaseDirectory { get; set; }
 
         internal readonly object StatementLockSync = new();
         internal readonly Dictionary<string, StatementLockState> StatementLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -341,6 +344,17 @@ namespace Glacier.Sql.Engine
         public void Checkpoint() => _catalog.Checkpoint();
         public Task CheckpointAsync() => Task.Run(() => _catalog.Checkpoint());
 
+        public PreparedSqlStatement Prepare(string sqlText)
+        {
+            if (sqlText == null) throw new ArgumentNullException(nameof(sqlText));
+            var lexer = new SqlLexer(sqlText, allowParameters: true);
+            var tokens = lexer.Tokenize();
+            var parser = new TSqlParser(tokens);
+            var stmt = parser.Parse();
+            var (named, posCount) = SqlParameterBinder.InspectParameters(stmt);
+            return new PreparedSqlStatement(this, sqlText, stmt, named, posCount);
+        }
+
         public async Task<ExecuteResult> ExecuteAsync(string sqlText, ExecutionContext context)
         {
             try
@@ -351,6 +365,50 @@ namespace Glacier.Sql.Engine
                 var stmt = parser.Parse();
 
                 return await ExecuteStatementAsync(stmt, context, sqlText: sqlText);
+            }
+            catch (Exception ex)
+            {
+                GlacierSqlDiagnostics.LogError($"SQL execution error: {ex.Message}", ex);
+                return ExecuteResult.Error($"Execution Error: {ex.Message}");
+            }
+        }
+
+        public async Task<ExecuteResult> ExecuteAsync(
+            string sqlText,
+            ExecutionContext context,
+            IReadOnlyDictionary<string, object?>? parameters)
+        {
+            try
+            {
+                var lexer = new SqlLexer(sqlText, allowParameters: true);
+                var tokens = lexer.Tokenize();
+                var parser = new TSqlParser(tokens);
+                var stmt = parser.Parse();
+                var bound = SqlParameterBinder.Bind(stmt, parameters);
+
+                return await ExecuteStatementAsync(bound, context, sqlText: sqlText);
+            }
+            catch (Exception ex)
+            {
+                GlacierSqlDiagnostics.LogError($"SQL execution error: {ex.Message}", ex);
+                return ExecuteResult.Error($"Execution Error: {ex.Message}");
+            }
+        }
+
+        public async Task<ExecuteResult> ExecuteAsync(
+            string sqlText,
+            ExecutionContext context,
+            params object?[] positionalParameters)
+        {
+            try
+            {
+                var lexer = new SqlLexer(sqlText, allowParameters: true);
+                var tokens = lexer.Tokenize();
+                var parser = new TSqlParser(tokens);
+                var stmt = parser.Parse();
+                var bound = SqlParameterBinder.Bind(stmt, positionalParameters);
+
+                return await ExecuteStatementAsync(bound, context, sqlText: sqlText);
             }
             catch (Exception ex)
             {

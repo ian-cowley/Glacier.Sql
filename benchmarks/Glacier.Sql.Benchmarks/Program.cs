@@ -40,6 +40,7 @@ public static class Program
             _ = bdn.TokenizeComplexJoin();
             _ = bdn.TokenizeInsertBatch();
             _ = bdn.TokenizeDdlCreateTable();
+            _ = bdn.TokenizeV2AnalyticalQuery();
         }
 
         const int iterations = 100_000;
@@ -48,6 +49,7 @@ public static class Program
         BenchmarkMethod("Complex JOIN (GROUP BY, AGG)", iterations, () => bdn.TokenizeComplexJoin());
         BenchmarkMethod("INSERT Batch", iterations, () => bdn.TokenizeInsertBatch());
         BenchmarkMethod("CREATE TABLE DDL (Constraints)", iterations, () => bdn.TokenizeDdlCreateTable());
+        BenchmarkMethod("v2.0 Analytical (CTE+Window+CASE)", iterations, () => bdn.TokenizeV2AnalyticalQuery());
     }
 
     private static void RunAstGenerationBenchmarks()
@@ -63,6 +65,7 @@ public static class Program
             _ = bdn.ParseComplexJoinAst();
             _ = bdn.ParseInsertBatchAst();
             _ = bdn.ParseDdlCreateTableAst();
+            _ = bdn.ParseV2AnalyticalAst();
         }
 
         const int iterations = 100_000;
@@ -71,6 +74,7 @@ public static class Program
         BenchmarkMethod("Complex JOIN AST", iterations, () => bdn.ParseComplexJoinAst());
         BenchmarkMethod("INSERT Statement AST", iterations, () => bdn.ParseInsertBatchAst());
         BenchmarkMethod("CREATE TABLE AST", iterations, () => bdn.ParseDdlCreateTableAst());
+        BenchmarkMethod("v2.0 Analytical AST (CTE+Window)", iterations, () => bdn.ParseV2AnalyticalAst());
     }
 
     private static void RunQueryPlanCompilationBenchmarks()
@@ -89,6 +93,11 @@ public static class Program
                 _ = bdn.PlanAggregateGroupBy();
                 _ = bdn.CompileScalarExpression();
                 _ = bdn.CompilePredicateExpression();
+                _ = bdn.PlanV2CteWindow();
+                _ = bdn.PlanV2CostReorderedJoin();
+                _ = bdn.ExecuteV2WindowPartition();
+                _ = bdn.ExecuteV2PreparedStatement();
+                _ = bdn.ExecuteV2SetOperation();
             }
 
             const int iterations = 50_000;
@@ -98,6 +107,13 @@ public static class Program
             BenchmarkMethod("Plan Aggregate + GROUP BY", iterations, () => bdn.PlanAggregateGroupBy());
             BenchmarkMethod("Compile Scalar Expression", iterations, () => bdn.CompileScalarExpression());
             BenchmarkMethod("Compile Predicate Expression", iterations, () => bdn.CompilePredicateExpression());
+            BenchmarkMethod("Plan v2.0 CTE + Window", 10_000, () => bdn.PlanV2CteWindow());
+            BenchmarkMethod("Plan v2.0 Cost-Reordered 3-Join", iterations, () => bdn.PlanV2CostReorderedJoin());
+
+            Console.WriteLine("\n[4] End-to-End v2.0 Execution Benchmarks (200-row table):");
+            BenchmarkMethod("Exec v2.0 Window Partition+RunSum", 500, () => bdn.ExecuteV2WindowPartition());
+            BenchmarkMethod("Exec v2.0 Prepared Statement", 1_000, () => bdn.ExecuteV2PreparedStatement());
+            BenchmarkMethod("Exec v2.0 Set Operation (UNION)", 500, () => bdn.ExecuteV2SetOperation());
         }
         finally
         {

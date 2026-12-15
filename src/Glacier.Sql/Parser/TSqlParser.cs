@@ -8,6 +8,7 @@ namespace Glacier.Sql.Parser
     {
         private readonly List<Token> _tokens;
         private int _position;
+        private int _nextPositionalParamIndex;
 
         public TSqlParser(List<Token> tokens)
         {
@@ -123,9 +124,37 @@ namespace Glacier.Sql.Parser
             return stmt;
         }
 
+        private bool IsContextualKeyword(string keyword)
+        {
+            return Current.Type == TokenType.Identifier &&
+                   Current.Text.Equals(keyword, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool MatchContextualKeyword(string keyword)
+        {
+            if (IsContextualKeyword(keyword))
+            {
+                _position++;
+                return true;
+            }
+            return false;
+        }
+
+        private void ConsumeContextualKeyword(string keyword, string? errorMessage = null)
+        {
+            if (MatchContextualKeyword(keyword))
+            {
+                return;
+            }
+            throw new SqlSyntaxException(
+                errorMessage ?? $"Expected '{keyword}' but found '{Current.Text}' ({Current.Type}) at line {Current.Line}, col {Current.Column}",
+                Current.Line,
+                Current.Column);
+        }
+
         internal SqlStatement ParseSingleStatement()
         {
-            if (Current.Type == TokenType.Select)
+            if (Current.Type == TokenType.Select || Current.Type == TokenType.With || Current.Type == TokenType.OpenParenthesis)
             {
                 return ParseSelect();
             }
@@ -215,6 +244,7 @@ namespace Glacier.Sql.Parser
         private string ParseColumnDataType(string columnName)
         {
             if (Match(TokenType.Int)) return "INT";
+            if (Match(TokenType.BigInt)) return "BIGINT";
             if (Match(TokenType.Float)) return "FLOAT";
             if (Match(TokenType.Varchar))
             {

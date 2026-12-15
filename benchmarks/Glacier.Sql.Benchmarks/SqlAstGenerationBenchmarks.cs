@@ -11,6 +11,7 @@ public class SqlAstGenerationBenchmarks
     private List<Token> _complexJoinTokens = null!;
     private List<Token> _insertBatchTokens = null!;
     private List<Token> _ddlCreateTableTokens = null!;
+    private List<Token> _v2AnalyticalTokens = null!;
 
     [GlobalSetup]
     public void Setup()
@@ -32,10 +33,17 @@ public class SqlAstGenerationBenchmarks
         const string ddlCreateTable = 
             "CREATE TABLE Orders (id INT PRIMARY KEY, customer_id INT NOT NULL, order_date DATETIME, total FLOAT CHECK (total >= 0));";
 
+        const string v2Analytical =
+            "WITH dept_stats AS (SELECT dept_id, SUM(salary) AS total_sal FROM Employees GROUP BY dept_id) " +
+            "SELECT e.id, e.name, ROW_NUMBER() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS rn, " +
+            "CASE WHEN e.salary >= 100000 THEN 'High' ELSE COALESCE(e.status, 'Unknown') END AS band " +
+            "FROM Employees e INNER JOIN dept_stats d ON e.dept_id = d.id WHERE e.salary BETWEEN 40000 AND 200000;";
+
         _simpleSelectTokens = new SqlLexer(simpleSelect).Tokenize();
         _complexJoinTokens = new SqlLexer(complexJoin).Tokenize();
         _insertBatchTokens = new SqlLexer(insertBatch).Tokenize();
         _ddlCreateTableTokens = new SqlLexer(ddlCreateTable).Tokenize();
+        _v2AnalyticalTokens = new SqlLexer(v2Analytical).Tokenize();
     }
 
     [Benchmark(Baseline = true)]
@@ -63,6 +71,13 @@ public class SqlAstGenerationBenchmarks
     public SqlStatement ParseDdlCreateTableAst()
     {
         var parser = new TSqlParser(_ddlCreateTableTokens);
+        return parser.Parse();
+    }
+
+    [Benchmark]
+    public SqlStatement ParseV2AnalyticalAst()
+    {
+        var parser = new TSqlParser(_v2AnalyticalTokens);
         return parser.Parse();
     }
 }

@@ -24,6 +24,12 @@ public class SqlTokenizationBenchmarks
     private const string DdlCreateTableSql = 
         "CREATE TABLE Orders (id INT PRIMARY KEY, customer_id INT NOT NULL, order_date DATETIME, total FLOAT CHECK (total >= 0));";
 
+    private const string V2AnalyticalSql =
+        "WITH dept_stats AS (SELECT dept_id, SUM(salary) AS total_sal FROM Employees GROUP BY dept_id) " +
+        "SELECT e.id, e.name, ROW_NUMBER() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS rn, " +
+        "CASE WHEN e.salary >= 100000 THEN 'High' ELSE COALESCE(e.status, 'Unknown') END AS band " +
+        "FROM Employees e INNER JOIN dept_stats d ON e.dept_id = d.dept_id WHERE e.salary BETWEEN 40000 AND 200000;";
+
     [Benchmark(Baseline = true)]
     public List<Token> TokenizeSimpleSelect()
     {
@@ -49,6 +55,13 @@ public class SqlTokenizationBenchmarks
     public List<Token> TokenizeDdlCreateTable()
     {
         var lexer = new SqlLexer(DdlCreateTableSql);
+        return lexer.Tokenize();
+    }
+
+    [Benchmark]
+    public List<Token> TokenizeV2AnalyticalQuery()
+    {
+        var lexer = new SqlLexer(V2AnalyticalSql);
         return lexer.Tokenize();
     }
 }

@@ -1,6 +1,6 @@
 # Glacier.Sql MCP Server (`Glacier.Sql.Host`)
 
-`Glacier.Sql.Host` exposes an embedded `Glacier.Sql` database over JSON-RPC stdio using the Model Context Protocol (`2024-11-05`) and AOT-compatible source-generated JSON serialization (`SqlMcpJsonContext`).
+`Glacier.Sql.Host` (`v2.0.0`) exposes an embedded `Glacier.Sql` database over JSON-RPC stdio using the Model Context Protocol (`2024-11-05`) and zero-reflection, Native AOT-compatible source-generated JSON serialization (`SqlMcpJsonContext`).
 
 ---
 
@@ -10,7 +10,7 @@
 dotnet publish src/Glacier.Sql.Host/Glacier.Sql.Host.csproj -c Release -o ./publish/glacier-sql
 ```
 
-You can also run directly via `dotnet run --project src/Glacier.Sql.Host/Glacier.Sql.Host.csproj -c Release -- --data-dir <path>`.
+You can also publish as a standalone Native AOT executable (`-p:PublishAot=true`) or run directly via `dotnet run --project src/Glacier.Sql.Host/Glacier.Sql.Host.csproj -c Release -- --data-dir <path>`.
 
 ---
 
@@ -51,7 +51,7 @@ On clean EOF / exit, `Glacier.Sql.Host` calls `catalog.Checkpoint()` to flush pe
 
 ### 1. `execute_sql`
 
-Executes any supported T-SQL statement or query against the active database and returns Markdown tables or affected-row confirmations.
+Executes any supported T-SQL statement or analytical query (including `WITH` CTEs, window functions, set operations, `CASE`/`CAST`, and direct `.parquet`/`.csv`/`.ipc` file queries) against the active database and returns Markdown tables or affected-row confirmations.
 
 - **Arguments:**
   - `sql` (`string`, required) — SQL statement or query text to execute.

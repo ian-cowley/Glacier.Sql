@@ -222,6 +222,12 @@ namespace Glacier.Sql.Engine
                 for (int i = 0; i < length; i++) s.ValidityMask.SetNull(i);
                 return s;
             }
+            if (dt == "BIGINT" || dt == "INT64")
+            {
+                var s = new Int64Series(name, length);
+                for (int i = 0; i < length; i++) s.ValidityMask.SetNull(i);
+                return s;
+            }
             if (dt == "FLOAT" || dt == "DOUBLE" || dt == "REAL")
             {
                 var s = new Float64Series(name, length);
@@ -269,6 +275,24 @@ namespace Glacier.Sql.Engine
                         var converted = ConvertValue(source.Get(i), dataType);
                         if (converted == null) s.ValidityMask.SetNull(i);
                         else { s.Memory.Span[i] = (int)converted; s.ValidityMask.SetValid(i); }
+                    }
+                }
+                return s;
+            }
+            if (dt == "BIGINT" || dt == "INT64")
+            {
+                var s = new Int64Series(name, length);
+                for (int i = 0; i < length; i++)
+                {
+                    if (!source.ValidityMask.IsValid(i))
+                    {
+                        s.ValidityMask.SetNull(i);
+                    }
+                    else
+                    {
+                        var converted = ConvertValue(source.Get(i), dataType);
+                        if (converted == null) s.ValidityMask.SetNull(i);
+                        else { s.Memory.Span[i] = (long)converted; s.ValidityMask.SetValid(i); }
                     }
                 }
                 return s;
@@ -373,6 +397,10 @@ namespace Glacier.Sql.Engine
                 if (dt == "INT" || dt == "INTEGER")
                 {
                     return Convert.ToInt32(val, CultureInfo.InvariantCulture);
+                }
+                if (dt == "BIGINT" || dt == "INT64")
+                {
+                    return Convert.ToInt64(val, CultureInfo.InvariantCulture);
                 }
                 if (dt == "FLOAT" || dt == "DOUBLE" || dt == "REAL")
                 {
@@ -646,53 +674,99 @@ namespace Glacier.Sql.Engine
             }
         }
 
+        private static void CollectTableRefLockRequests(
+            SqlTableRef? tableRef,
+            CatalogManager catalog,
+            Dictionary<string, bool> lockRequests,
+            bool exclusive,
+            HashSet<string>? visitedViews,
+            HashSet<string>? activeCtes)
+        {
+            switch (tableRef)
+            {
+                case SqlTableSource source:
+                    if (activeCtes != null && activeCtes.Contains(source.TableName))
+                    {
+                        return;
+                    }
+                    CollectTableOrViewLockRequests(source.TableName, catalog, lockRequests, exclusive, visitedViews);
+                    break;
+
+                case SqlDerivedTableSource derived:
+                    CollectSelectLockRequests(derived.Subquery, catalog, lockRequests, exclusive, visitedViews, activeCtes);
+                    break;
+
+                case SqlFileTableSource:
+                    // External files (.parquet, .csv, .ipc) are read-only and do not use catalog table locks.
+                    break;
+            }
+        }
+
         private static void CollectSelectLockRequests(
             SelectStatement select,
             CatalogManager catalog,
             Dictionary<string, bool> lockRequests,
             bool exclusive,
-            HashSet<string>? visitedViews = null)
+            HashSet<string>? visitedViews = null,
+            HashSet<string>? activeCtes = null)
         {
-            if (select.From is SqlTableSource source)
+            HashSet<string>? scopedCtes = activeCtes;
+            if (select.WithCtes.Count > 0)
             {
-                CollectTableOrViewLockRequests(source.TableName, catalog, lockRequests, exclusive, visitedViews);
+                scopedCtes = activeCtes != null
+                    ? new HashSet<string>(activeCtes, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var cte in select.WithCtes)
+                {
+                    if (cte.IsRecursive)
+                    {
+                        scopedCtes.Add(cte.Name);
+                    }
+                    CollectSelectLockRequests(cte.Query, catalog, lockRequests, exclusive: false, visitedViews, scopedCtes);
+                    scopedCtes.Add(cte.Name);
+                }
             }
+
+            CollectTableRefLockRequests(select.From, catalog, lockRequests, exclusive, visitedViews, scopedCtes);
 
             foreach (var join in select.Joins)
             {
-                if (join.Table is SqlTableSource joinSource)
-                {
-                    CollectTableOrViewLockRequests(joinSource.TableName, catalog, lockRequests, exclusive, visitedViews);
-                }
+                CollectTableRefLockRequests(join.Table, catalog, lockRequests, exclusive, visitedViews, scopedCtes);
                 if (join.On != null)
                 {
-                    CollectExpressionLockRequests(join.On, catalog, lockRequests, visitedViews);
+                    CollectExpressionLockRequests(join.On, catalog, lockRequests, visitedViews, scopedCtes);
                 }
             }
 
             foreach (var proj in select.Projections)
             {
-                CollectExpressionLockRequests(proj.Expression, catalog, lockRequests, visitedViews);
+                CollectExpressionLockRequests(proj.Expression, catalog, lockRequests, visitedViews, scopedCtes);
             }
 
             if (select.Where != null)
             {
-                CollectExpressionLockRequests(select.Where, catalog, lockRequests, visitedViews);
+                CollectExpressionLockRequests(select.Where, catalog, lockRequests, visitedViews, scopedCtes);
             }
 
             foreach (var grp in select.GroupBy)
             {
-                CollectExpressionLockRequests(grp, catalog, lockRequests, visitedViews);
+                CollectExpressionLockRequests(grp, catalog, lockRequests, visitedViews, scopedCtes);
             }
 
             if (select.Having != null)
             {
-                CollectExpressionLockRequests(select.Having, catalog, lockRequests, visitedViews);
+                CollectExpressionLockRequests(select.Having, catalog, lockRequests, visitedViews, scopedCtes);
             }
 
             foreach (var ord in select.OrderBy)
             {
-                CollectExpressionLockRequests(ord.Expression, catalog, lockRequests, visitedViews);
+                CollectExpressionLockRequests(ord.Expression, catalog, lockRequests, visitedViews, scopedCtes);
+            }
+
+            foreach (var setOp in select.SetOperations)
+            {
+                CollectSelectLockRequests(setOp.Right, catalog, lockRequests, exclusive, visitedViews, scopedCtes);
             }
         }
 
@@ -700,45 +774,81 @@ namespace Glacier.Sql.Engine
             SqlExpression expr,
             CatalogManager catalog,
             Dictionary<string, bool> lockRequests,
-            HashSet<string>? visitedViews = null)
+            HashSet<string>? visitedViews = null,
+            HashSet<string>? activeCtes = null)
         {
             switch (expr)
             {
                 case SqlSubqueryExpression sub:
-                    CollectSelectLockRequests(sub.SelectQuery, catalog, lockRequests, exclusive: false, visitedViews);
+                    CollectSelectLockRequests(sub.SelectQuery, catalog, lockRequests, exclusive: false, visitedViews, activeCtes);
                     break;
 
                 case SqlExistsExpression exists:
-                    CollectSelectLockRequests(exists.SelectQuery, catalog, lockRequests, exclusive: false, visitedViews);
+                    CollectSelectLockRequests(exists.SelectQuery, catalog, lockRequests, exclusive: false, visitedViews, activeCtes);
                     break;
 
                 case SqlInSubqueryExpression inSub:
-                    CollectExpressionLockRequests(inSub.Left, catalog, lockRequests, visitedViews);
-                    CollectSelectLockRequests(inSub.Subquery, catalog, lockRequests, exclusive: false, visitedViews);
+                    CollectExpressionLockRequests(inSub.Left, catalog, lockRequests, visitedViews, activeCtes);
+                    CollectSelectLockRequests(inSub.Subquery, catalog, lockRequests, exclusive: false, visitedViews, activeCtes);
                     break;
 
                 case SqlInListExpression inList:
-                    CollectExpressionLockRequests(inList.Left, catalog, lockRequests, visitedViews);
+                    CollectExpressionLockRequests(inList.Left, catalog, lockRequests, visitedViews, activeCtes);
                     foreach (var item in inList.List)
                     {
-                        CollectExpressionLockRequests(item, catalog, lockRequests, visitedViews);
+                        CollectExpressionLockRequests(item, catalog, lockRequests, visitedViews, activeCtes);
                     }
                     break;
 
                 case SqlBinaryExpression bin:
-                    CollectExpressionLockRequests(bin.Left, catalog, lockRequests, visitedViews);
-                    CollectExpressionLockRequests(bin.Right, catalog, lockRequests, visitedViews);
+                    CollectExpressionLockRequests(bin.Left, catalog, lockRequests, visitedViews, activeCtes);
+                    CollectExpressionLockRequests(bin.Right, catalog, lockRequests, visitedViews, activeCtes);
                     break;
 
                 case SqlUnaryExpression unary:
-                    CollectExpressionLockRequests(unary.Operand, catalog, lockRequests, visitedViews);
+                    CollectExpressionLockRequests(unary.Operand, catalog, lockRequests, visitedViews, activeCtes);
                     break;
 
                 case SqlFunctionCall fn:
                     foreach (var arg in fn.Arguments)
                     {
-                        CollectExpressionLockRequests(arg, catalog, lockRequests, visitedViews);
+                        CollectExpressionLockRequests(arg, catalog, lockRequests, visitedViews, activeCtes);
                     }
+                    break;
+
+                case SqlCaseExpression caseExpr:
+                    if (caseExpr.InputExpression != null)
+                        CollectExpressionLockRequests(caseExpr.InputExpression, catalog, lockRequests, visitedViews, activeCtes);
+                    foreach (var w in caseExpr.WhenClauses)
+                    {
+                        CollectExpressionLockRequests(w.Condition, catalog, lockRequests, visitedViews, activeCtes);
+                        CollectExpressionLockRequests(w.Result, catalog, lockRequests, visitedViews, activeCtes);
+                    }
+                    if (caseExpr.ElseExpression != null)
+                        CollectExpressionLockRequests(caseExpr.ElseExpression, catalog, lockRequests, visitedViews, activeCtes);
+                    break;
+
+                case SqlCastExpression cast:
+                    CollectExpressionLockRequests(cast.Expression, catalog, lockRequests, visitedViews, activeCtes);
+                    break;
+
+                case SqlBetweenExpression btw:
+                    CollectExpressionLockRequests(btw.Expression, catalog, lockRequests, visitedViews, activeCtes);
+                    CollectExpressionLockRequests(btw.Low, catalog, lockRequests, visitedViews, activeCtes);
+                    CollectExpressionLockRequests(btw.High, catalog, lockRequests, visitedViews, activeCtes);
+                    break;
+
+                case SqlLikeExpression lk:
+                    CollectExpressionLockRequests(lk.Expression, catalog, lockRequests, visitedViews, activeCtes);
+                    CollectExpressionLockRequests(lk.Pattern, catalog, lockRequests, visitedViews, activeCtes);
+                    break;
+
+                case SqlWindowExpression win:
+                    CollectExpressionLockRequests(win.Function, catalog, lockRequests, visitedViews, activeCtes);
+                    foreach (var pb in win.Over.PartitionBy)
+                        CollectExpressionLockRequests(pb, catalog, lockRequests, visitedViews, activeCtes);
+                    foreach (var ob in win.Over.OrderBy)
+                        CollectExpressionLockRequests(ob.Expression, catalog, lockRequests, visitedViews, activeCtes);
                     break;
             }
         }
@@ -769,18 +879,7 @@ namespace Glacier.Sql.Engine
                 // 3. CHECK
                 if (!string.IsNullOrEmpty(col.CheckExpression))
                 {
-                    var lexer = new SqlLexer(col.CheckExpression);
-                    var tokens = lexer.Tokenize();
-                    var parser = new TSqlParser(tokens);
-                    var checkExpr = parser.ParseExpression(0);
-
-                    var compiled = _planner.CompileExpression(checkExpr, meta.TableName);
-
-                    var violatingDf = await df.Lazy().Filter((compiled == Expr.Lit(false)) & compiled.IsNotNull()).Collect();
-                    if (violatingDf.RowCount > 0)
-                    {
-                        throw new Exception($"Violation of CHECK constraint '{col.CheckExpression}' on column '{col.Name}' in table '{meta.TableName}'.");
-                    }
+                    await ValidateCheckConstraintAsync(meta, col, df).ConfigureAwait(false);
                 }
             }
         }
@@ -825,18 +924,26 @@ namespace Glacier.Sql.Engine
                 // 3. CHECK (only need to evaluate against new rows)
                 if (!string.IsNullOrEmpty(col.CheckExpression))
                 {
-                    var lexer = new SqlLexer(col.CheckExpression);
-                    var tokens = lexer.Tokenize();
-                    var parser = new TSqlParser(tokens);
-                    var checkExpr = parser.ParseExpression(0);
+                    await ValidateCheckConstraintAsync(meta, col, newRowsDf).ConfigureAwait(false);
+                }
+            }
+        }
 
-                    var compiled = _planner.CompileExpression(checkExpr, meta.TableName);
+        private async Task ValidateCheckConstraintAsync(TableMetadata meta, ColumnMetadata col, DataFrame rowsDf)
+        {
+            var lexer = new SqlLexer(col.CheckExpression!);
+            var tokens = lexer.Tokenize();
+            var parser = new TSqlParser(tokens);
+            var checkExpr = parser.ParseExpression(0);
 
-                    var violatingDf = await newRowsDf.Lazy().Filter((compiled == Expr.Lit(false)) & compiled.IsNotNull()).Collect();
-                    if (violatingDf.RowCount > 0)
-                    {
-                        throw new Exception($"Violation of CHECK constraint '{col.CheckExpression}' on column '{col.Name}' in table '{meta.TableName}'.");
-                    }
+            var mask = await _planner.EvaluateConditionMaskAsync(rowsDf, checkExpr, meta.TableName).ConfigureAwait(false);
+            var span = mask.Memory.Span;
+            var validity = mask.ValidityMask;
+            for (int r = 0; r < rowsDf.RowCount; r++)
+            {
+                if (validity.IsValid(r) && !span[r])
+                {
+                    throw new Exception($"Violation of CHECK constraint '{col.CheckExpression}' on column '{col.Name}' in table '{meta.TableName}'.");
                 }
             }
         }
@@ -879,6 +986,26 @@ namespace Glacier.Sql.Engine
                     {
                         if (hasNulls && !mask.IsValid(r)) continue;
                         double val = span[r];
+                        if (!set.Add(val))
+                        {
+                            throw new Exception($"Violation of UNIQUE/PRIMARY KEY constraint on column '{colName}' in table '{tableName}'. Duplicate value '{val}' is not allowed.");
+                        }
+                    }
+                }
+            }
+            else if (first is Int64Series)
+            {
+                var set = new HashSet<long>();
+                for (int s = 0; s < seriesList.Count; s++)
+                {
+                    var i64 = (Int64Series)seriesList[s];
+                    var span = i64.Memory.Span;
+                    var mask = i64.ValidityMask;
+                    bool hasNulls = mask.HasNulls;
+                    for (int r = 0; r < i64.Length; r++)
+                    {
+                        if (hasNulls && !mask.IsValid(r)) continue;
+                        long val = span[r];
                         if (!set.Add(val))
                         {
                             throw new Exception($"Violation of UNIQUE/PRIMARY KEY constraint on column '{colName}' in table '{tableName}'. Duplicate value '{val}' is not allowed.");
