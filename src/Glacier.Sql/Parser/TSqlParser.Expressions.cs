@@ -44,14 +44,22 @@ namespace Glacier.Sql.Parser
 
         public SqlExpression ParseExpression(int precedence)
         {
-            var left = ParsePrefixExpression();
-
-            while (precedence < GetInfixPrecedence())
+            EnterRecursion();
+            try
             {
-                left = ParseInfixExpression(left);
-            }
+                var left = ParsePrefixExpression();
 
-            return left;
+                while (precedence < GetInfixPrecedence())
+                {
+                    left = ParseInfixExpression(left);
+                }
+
+                return left;
+            }
+            finally
+            {
+                ExitRecursion();
+            }
         }
 
         private SqlExpression ParsePrefixExpression()

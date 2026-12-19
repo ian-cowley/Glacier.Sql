@@ -139,6 +139,7 @@ namespace Glacier.Sql.Catalog
                         {
                             foreach (var meta in metadataList)
                             {
+                                ValidateTableNameAndBackingFile(meta.TableName, meta.BackingFile);
                                 if (meta.TableId == Guid.Empty)
                                 {
                                     meta.TableId = DeriveLegacyTableId(meta.TableName);
@@ -308,9 +309,14 @@ namespace Glacier.Sql.Catalog
                             }
                             else
                             {
+                                int maxCount = (r.Payload.Length - 4) / 4;
+                                if (count > maxCount)
+                                {
+                                    throw new InvalidDataException($"Corrupt WAL RowDeleteDelta count ({count}) exceeds payload capacity ({maxCount}).");
+                                }
                                 var deletedSet = new HashSet<int>(count);
                                 int offset = 4;
-                                for (int i = 0; i < count && offset + 4 <= r.Payload.Length; i++, offset += 4)
+                                for (int i = 0; i < count; i++, offset += 4)
                                 {
                                     deletedSet.Add(BitConverter.ToInt32(r.Payload.AsSpan(offset, 4)));
                                 }
@@ -339,22 +345,23 @@ namespace Glacier.Sql.Catalog
                         if (r.Payload.Length >= 4)
                         {
                             int count = BitConverter.ToInt32(r.Payload.AsSpan(0, 4));
-                            int indicesBytes = count * 4;
-                            if (count >= 0 && 4 + indicesBytes <= r.Payload.Length)
+                            long indicesBytes = (long)count * 4L;
+                            if (count < 0 || 4L + indicesBytes > r.Payload.Length)
                             {
-                                var updatedIndices = new int[count];
-                                int offset = 4;
-                                for (int i = 0; i < count; i++, offset += 4)
-                                {
-                                    updatedIndices[i] = BitConverter.ToInt32(r.Payload.AsSpan(offset, 4));
-                                }
+                                throw new InvalidDataException($"Corrupt WAL RowUpdateDelta count ({count}) exceeds payload length ({r.Payload.Length}).");
+                            }
+                            var updatedIndices = new int[count];
+                            int offset = 4;
+                            for (int i = 0; i < count; i++, offset += 4)
+                            {
+                                updatedIndices[i] = BitConverter.ToInt32(r.Payload.AsSpan(offset, 4));
+                            }
 
-                                var updatedRowsDf = TableStorage.DeserializeDataFrame(r.Payload.AsSpan(offset));
-                                if (updatedRowsDf.Columns.Count > 0)
-                                {
-                                    var patchedDf = TableStorage.ApplyUpdatedRows(entry.CurrentSnapshot, updatedIndices, updatedRowsDf);
-                                    entry.ApplyMutation(patchedDf, r.Lsn, Guid.Empty);
-                                }
+                            var updatedRowsDf = TableStorage.DeserializeDataFrame(r.Payload.AsSpan(offset));
+                            if (updatedRowsDf.Columns.Count > 0)
+                            {
+                                var patchedDf = TableStorage.ApplyUpdatedRows(entry.CurrentSnapshot, updatedIndices, updatedRowsDf);
+                                entry.ApplyMutation(patchedDf, r.Lsn, Guid.Empty);
                             }
                         }
                     }
@@ -457,14 +464,56 @@ namespace Glacier.Sql.Catalog
             }
         }
 
+        private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        private void ValidateTableNameAndBackingFile(string tableName, string? backingFile)
+        {
+            if (string.IsNullOrWhiteSpace(tableName))
+            {
+                throw new ArgumentException("Table name cannot be empty.", nameof(tableName));
+            }
+            if (tableName.Contains('/') || tableName.Contains('\\') || tableName.Contains("..", StringComparison.Ordinal) ||
+                Path.IsPathRooted(tableName) || tableName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                throw new ArgumentException($"Invalid table name '{tableName}': path separators and traversal characters are forbidden.", nameof(tableName));
+            }
+            int firstDot = tableName.IndexOf('.');
+            string baseStem = firstDot >= 0 ? tableName[..firstDot] : tableName;
+            if (WindowsReservedNames.Contains(baseStem))
+            {
+                throw new ArgumentException($"Invalid table name '{tableName}': reserved device name.", nameof(tableName));
+            }
+
+            if (!string.IsNullOrEmpty(backingFile))
+            {
+                string dataFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_dataDir));
+                string dataPrefix = dataFull + Path.DirectorySeparatorChar;
+                string backingFull = Path.GetFullPath(backingFile);
+                StringComparison cmp = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                if (!backingFull.StartsWith(dataPrefix, cmp))
+                {
+                    throw new UnauthorizedAccessException($"Table backing file '{backingFile}' escapes catalog data directory.");
+                }
+            }
+        }
+
         public void AddTable(string tableName, List<ColumnMetadata> columns)
         {
+            string backingFile = Path.Combine(_dataDir, $"{tableName}.ipc");
+            ValidateTableNameAndBackingFile(tableName, backingFile);
             var meta = new TableMetadata
             {
                 TableId = Guid.NewGuid(),
                 TableName = tableName,
                 Columns = columns,
-                BackingFile = Path.Combine(_dataDir, $"{tableName}.ipc")
+                BackingFile = backingFile
             };
 
             TableStorage.InitializeTable(meta.BackingFile, columns);
@@ -482,12 +531,14 @@ namespace Glacier.Sql.Catalog
 
         internal TableMetadata AddTableInMemory(string tableName, List<ColumnMetadata> columns)
         {
+            string backingFile = Path.Combine(_dataDir, $"{tableName}.ipc");
+            ValidateTableNameAndBackingFile(tableName, backingFile);
             var meta = new TableMetadata
             {
                 TableId = Guid.NewGuid(),
                 TableName = tableName,
                 Columns = columns,
-                BackingFile = Path.Combine(_dataDir, $"{tableName}.ipc")
+                BackingFile = backingFile
             };
 
             lock (_catalogLock)

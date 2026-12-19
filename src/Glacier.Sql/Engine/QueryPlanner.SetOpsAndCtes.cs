@@ -20,7 +20,13 @@ namespace Glacier.Sql.Engine
             PlanExecutionOptions? options)
         {
             var scope = new CteScope(parentScope);
-            int maxRecursion = select.MaxRecursion ?? options?.MaxRecursionDepth ?? 100;
+            const int DefaultMaxRecursion = 100;
+            const int HardMaxRecursionCap = 1000;
+            int hostLimit = options?.MaxRecursionDepth > 0
+                ? Math.Min(options.MaxRecursionDepth, HardMaxRecursionCap)
+                : DefaultMaxRecursion;
+            int requested = select.MaxRecursion ?? hostLimit;
+            int maxRecursion = requested <= 0 ? hostLimit : Math.Min(requested, hostLimit);
 
             foreach (var cte in select.WithCtes)
             {
@@ -392,19 +398,23 @@ namespace Glacier.Sql.Engine
                 throw new ArgumentException("File path in FROM/JOIN cannot be empty.");
             }
 
-            string fullPath = Path.GetFullPath(rawPath);
+            string? baseFull = null;
+            string fullPath;
             if (options != null && !string.IsNullOrWhiteSpace(options.ExternalFileBaseDirectory))
             {
-                string baseFull = Path.GetFullPath(options.ExternalFileBaseDirectory);
-                if (!baseFull.EndsWith(Path.DirectorySeparatorChar))
-                {
-                    baseFull += Path.DirectorySeparatorChar;
-                }
-                if (!fullPath.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(fullPath, baseFull.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new UnauthorizedAccessException($"Access denied to external file '{fileSource.FilePath}' outside allowed base directory.");
-                }
+                baseFull = Path.GetFullPath(options.ExternalFileBaseDirectory);
+                fullPath = Path.IsPathRooted(rawPath)
+                    ? Path.GetFullPath(rawPath)
+                    : Path.GetFullPath(rawPath, baseFull);
+            }
+            else
+            {
+                fullPath = Path.GetFullPath(rawPath);
+            }
+
+            if (baseFull != null)
+            {
+                EnsureContainedWithoutSymlinkEscape(fullPath, baseFull, fileSource.FilePath);
             }
 
             if (!File.Exists(fullPath))
@@ -413,6 +423,57 @@ namespace Glacier.Sql.Engine
             }
 
             return fullPath;
+        }
+
+        private static void EnsureContainedWithoutSymlinkEscape(string fullPath, string baseFull, string rawPath)
+        {
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            string normalizedBase = Path.TrimEndingDirectorySeparator(baseFull);
+            string basePrefix = normalizedBase + Path.DirectorySeparatorChar;
+
+            if (!fullPath.StartsWith(basePrefix, cmp) && !string.Equals(fullPath, normalizedBase, cmp))
+            {
+                throw new UnauthorizedAccessException($"Access denied to external file '{rawPath}' outside allowed base directory.");
+            }
+
+            // Root-down symlink/reparse check skipping drive roots (e.g. C:\) where ResolveLinkTarget throws.
+            string relative = Path.GetRelativePath(normalizedBase, fullPath);
+            string current = normalizedBase;
+            foreach (string segment in relative.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, segment);
+                if (string.Equals(current, Path.GetPathRoot(current), cmp))
+                {
+                    continue;
+                }
+                if (Directory.Exists(current))
+                {
+                    var target = Directory.ResolveLinkTarget(current, returnFinalTarget: true);
+                    if (target != null)
+                    {
+                        string resolvedDir = Path.GetFullPath(target.FullName);
+                        if (!resolvedDir.StartsWith(basePrefix, cmp) && !string.Equals(resolvedDir, normalizedBase, cmp))
+                        {
+                            throw new UnauthorizedAccessException($"Access denied: symlink '{rawPath}' resolves outside allowed base directory.");
+                        }
+                    }
+                }
+                else if (File.Exists(current))
+                {
+                    var target = File.ResolveLinkTarget(current, returnFinalTarget: true);
+                    if (target != null)
+                    {
+                        string resolvedFile = Path.GetFullPath(target.FullName);
+                        if (!resolvedFile.StartsWith(basePrefix, cmp) && !string.Equals(resolvedFile, normalizedBase, cmp))
+                        {
+                            throw new UnauthorizedAccessException($"Access denied: symlink '{rawPath}' resolves outside allowed base directory.");
+                        }
+                    }
+                }
+            }
         }
 
         private async Task<(TableMetadata Metadata, LazyFrame Frame)> ResolveTableRefAsync(

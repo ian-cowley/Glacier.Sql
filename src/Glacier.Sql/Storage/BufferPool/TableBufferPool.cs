@@ -120,32 +120,40 @@ namespace Glacier.Sql.Storage.BufferPool
             }
         }
 
+        private readonly object _checkpointLock = new();
+
         public void CheckpointAll(WalWriter? walWriter = null)
         {
-            ulong highestFlushedLsn = 0;
-
-            if (walWriter != null)
+            lock (_checkpointLock)
             {
-                walWriter.AppendRecord(WalRecordType.CheckpointStart, Guid.Empty, string.Empty, ReadOnlySpan<byte>.Empty);
-            }
+                ulong highestFlushedLsn = 0;
+                ulong snapshotLsn = walWriter?.CurrentLsn ?? 0;
 
-            foreach (var kvp in _buffers)
-            {
-                ulong flushedLsn = FlushCommittedEntry(kvp.Value, walWriter);
-                if (flushedLsn > highestFlushedLsn)
+                if (walWriter != null)
                 {
-                    highestFlushedLsn = flushedLsn;
+                    walWriter.AppendRecord(WalRecordType.CheckpointStart, Guid.Empty, string.Empty, ReadOnlySpan<byte>.Empty);
                 }
-            }
 
-            if (walWriter != null)
-            {
-                walWriter.AppendRecord(WalRecordType.CheckpointEnd, Guid.Empty, string.Empty, ReadOnlySpan<byte>.Empty);
-                ulong maxCandidate = highestFlushedLsn > 0 ? highestFlushedLsn : walWriter.CurrentLsn;
-                bool hasPending = AdvanceSafeCheckpointLsn(walWriter, maxCandidate);
-                if (!hasPending)
+                foreach (var kvp in _buffers)
                 {
-                    walWriter.Truncate(Math.Max(walWriter.CheckpointLsn, walWriter.CurrentLsn));
+                    ulong flushedLsn = FlushCommittedEntry(kvp.Value, walWriter);
+                    if (flushedLsn > highestFlushedLsn)
+                    {
+                        highestFlushedLsn = flushedLsn;
+                    }
+                }
+
+                if (walWriter != null)
+                {
+                    walWriter.AppendRecord(WalRecordType.CheckpointEnd, Guid.Empty, string.Empty, ReadOnlySpan<byte>.Empty);
+                    // Only ever consider records that existed at or before snapshotLsn so concurrent appends
+                    // occurring after the buffer scan cannot be truncated before being flushed.
+                    ulong maxCandidate = highestFlushedLsn > 0 ? Math.Min(highestFlushedLsn, snapshotLsn > 0 ? snapshotLsn : highestFlushedLsn) : snapshotLsn;
+                    bool hasPending = AdvanceSafeCheckpointLsn(walWriter, maxCandidate);
+                    if (!hasPending && maxCandidate > 0)
+                    {
+                        walWriter.Truncate(Math.Min(walWriter.CheckpointLsn, snapshotLsn));
+                    }
                 }
             }
         }

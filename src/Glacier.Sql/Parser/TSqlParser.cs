@@ -6,9 +6,24 @@ namespace Glacier.Sql.Parser
 {
     public partial class TSqlParser
     {
+        private const int MaxParseDepth = 128;
         private readonly List<Token> _tokens;
         private int _position;
         private int _nextPositionalParamIndex;
+        private int _depth;
+
+        private void EnterRecursion()
+        {
+            if (++_depth > MaxParseDepth)
+            {
+                throw new SqlSyntaxException(
+                    $"SQL expression or query nesting depth exceeds maximum ({MaxParseDepth}).",
+                    Current.Line,
+                    Current.Column);
+            }
+        }
+
+        private void ExitRecursion() => _depth--;
 
         public TSqlParser(List<Token> tokens)
         {

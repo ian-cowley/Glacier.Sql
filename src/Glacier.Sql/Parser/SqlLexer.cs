@@ -295,10 +295,11 @@ namespace Glacier.Sql.Parser
                 }
                 int contentLength = _position - contentStart;
                 string ident = contentLength == 0 ? string.Empty : _input.Substring(contentStart, contentLength);
-                if (Peek() == ']')
+                if (Peek() != ']')
                 {
-                    ReadChar(); // consume ']'
+                    return new Token(TokenType.Invalid, "[" + ident, startLine, startColumn);
                 }
+                ReadChar(); // consume ']'
                 return new Token(TokenType.Identifier, ident, startLine, startColumn);
             }
 
@@ -345,7 +346,7 @@ namespace Glacier.Sql.Parser
                 string unterminated = !hasEscape
                     ? (unterminatedLen == 0 ? string.Empty : _input.Substring(contentStart, unterminatedLen))
                     : UnescapeQuotedString(inputSpan.Slice(contentStart, unterminatedLen));
-                return new Token(TokenType.StringLiteral, unterminated, startLine, startColumn);
+                return new Token(TokenType.Invalid, "'" + unterminated, startLine, startColumn);
             }
 
             // Numbers

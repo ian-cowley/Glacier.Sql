@@ -78,6 +78,7 @@ Run `dotnet run -c Release`, or run the bundled sample (`dotnet run --project sa
 
 ## Next Steps
 
+- Continue to [Tutorial 02: Glacier.Sql v2.0.0 Deep Dive](02_v2_deep_dive.md) for recursive CTEs, window frames, range joins, external Parquet/IPC scans, and WAL checkpointing.
 - Read the [SQL & API Manual](../manual.md) for CTEs, window functions, set operations, range joins, direct Parquet/CSV/IPC file queries, views, and `AFTER` / `INSTEAD OF` triggers.
 - Connect an AI client to `Glacier.Sql.Host` using the [MCP Server Setup](../mcp.md) guide.
 - Check [Architecture](../architecture.md) to see how `QueryPlanner` lowers SQL ASTs into `Glacier.Polaris` `LazyFrame` graphs.
