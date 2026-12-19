@@ -167,13 +167,28 @@ namespace Glacier.Sql.Host.Mcp
         }
 
         public SqlMcpServer(CatalogManager catalog, SqlEngine engine, Stream inputStream, Stream outputStream)
+            : this(catalog, engine, inputStream, outputStream, allowExternalFileQueries: false, externalFileBaseDirectory: null)
+        {
+        }
+
+        public SqlMcpServer(
+            CatalogManager catalog,
+            SqlEngine engine,
+            Stream inputStream,
+            Stream outputStream,
+            bool allowExternalFileQueries,
+            string? externalFileBaseDirectory = null)
         {
             _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
             _engine = engine ?? throw new ArgumentNullException(nameof(engine));
             ArgumentNullException.ThrowIfNull(inputStream);
             ArgumentNullException.ThrowIfNull(outputStream);
 
-            _context = new Engine.ExecutionContext(_catalog);
+            _context = new Engine.ExecutionContext(_catalog)
+            {
+                AllowExternalFileQueries = allowExternalFileQueries,
+                ExternalFileBaseDirectory = externalFileBaseDirectory
+            };
             _logPath = ResolveLogPath(_catalog.DataDirectory);
 
             Log("SQL MCP Server instance created.");
@@ -188,11 +203,44 @@ namespace Glacier.Sql.Host.Mcp
             Log("IO setup complete.");
         }
 
+        private const int MaxLineLength = 4 * 1024 * 1024;
+
+        private async Task<string?> ReadBoundedLineAsync()
+        {
+            var sb = new StringBuilder();
+            while (true)
+            {
+                int ch = _reader.Read();
+                if (ch < 0)
+                {
+                    return sb.Length > 0 ? sb.ToString() : null;
+                }
+                if (ch == '\n')
+                {
+                    if (sb.Length > 0 && sb[sb.Length - 1] == '\r')
+                    {
+                        sb.Length--;
+                    }
+                    return sb.ToString();
+                }
+                if (sb.Length >= MaxLineLength)
+                {
+                    while ((ch = _reader.Read()) >= 0 && ch != '\n') { }
+                    throw new InvalidDataException($"MCP JSON-RPC message exceeds maximum line length ({MaxLineLength} chars).");
+                }
+                sb.Append((char)ch);
+                if (sb.Length % 65536 == 0)
+                {
+                    await Task.Yield();
+                }
+            }
+        }
+
         public async Task RunAsync()
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            while (await _reader.ReadLineAsync() is { } line)
+            while (await ReadBoundedLineAsync() is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
