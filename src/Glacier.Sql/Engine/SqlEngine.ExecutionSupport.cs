@@ -1066,20 +1066,24 @@ namespace Glacier.Sql.Engine
                     }
                 }
             }
-            else if (first is Utf8StringSeries)
+            else if (first is Utf8StringSeries or Utf8ViewSeries)
             {
                 var set = new HashSet<string>(StringComparer.Ordinal);
                 var lookup = set.GetAlternateLookup<ReadOnlySpan<char>>();
                 Span<char> stackBuf = stackalloc char[256];
                 for (int s = 0; s < seriesList.Count; s++)
                 {
-                    var u8 = (Utf8StringSeries)seriesList[s];
-                    var mask = u8.ValidityMask;
+                    var cur = seriesList[s];
+                    var u8 = cur as Utf8StringSeries;
+                    var uv = cur as Utf8ViewSeries;
+                    if (u8 == null && uv == null)
+                        throw new InvalidOperationException($"Mixed non-string column {cur.GetType().Name} in UNIQUE/PRIMARY KEY validation for '{colName}'.");
+                    var mask = cur.ValidityMask;
                     bool hasNulls = mask.HasNulls;
-                    for (int r = 0; r < u8.Length; r++)
+                    for (int r = 0; r < cur.Length; r++)
                     {
                         if (hasNulls && !mask.IsValid(r)) continue;
-                        var utf8Bytes = u8.GetStringSpan(r);
+                        var utf8Bytes = uv != null ? uv.GetSpan(r) : u8!.GetStringSpan(r);
                         int maxChars = Encoding.UTF8.GetMaxCharCount(utf8Bytes.Length);
                         char[]? rented = maxChars > stackBuf.Length ? ArrayPool<char>.Shared.Rent(maxChars) : null;
                         Span<char> charBuf = rented != null ? rented : stackBuf;

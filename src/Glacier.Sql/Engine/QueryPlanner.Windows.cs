@@ -672,36 +672,79 @@ namespace Glacier.Sql.Engine
                 }
                 default:
                 {
+                    bool allView = true;
+                    bool anyValid = false;
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        var rs = rowSources[r];
+                        int sr = sourceIndices[r];
+                        if (rs != null && rs.ValidityMask.IsValid(sr))
+                        {
+                            anyValid = true;
+                            if (rs is not Utf8ViewSeries) { allView = false; break; }
+                        }
+                    }
+
+                    if (anyValid && allView)
+                    {
+                        var dst = new Utf8ViewSeries(targetName, rowCount);
+                        try
+                        {
+                            for (int r = 0; r < rowCount; r++)
+                            {
+                                var sr = sourceIndices[r];
+                                if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(sr))
+                                    uv.Take(dst, sr, r);
+                                else
+                                    dst.ValidityMask.SetNull(r);
+                            }
+                            return dst;
+                        }
+                        catch
+                        {
+                            dst.Dispose();
+                            throw;
+                        }
+                    }
+
                     long totalBytes = 0;
                     for (int r = 0; r < rowCount; r++)
                     {
-                        if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(sourceIndices[r]))
-                        {
-                            totalBytes += su.GetStringSpan(sourceIndices[r]).Length;
-                        }
+                        int sr = sourceIndices[r];
+                        if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(sr))
+                            totalBytes += uv.GetSpan(sr).Length;
+                        else if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(sr))
+                            totalBytes += su.GetStringSpan(sr).Length;
                     }
-                    var dst = new Utf8StringSeries(targetName, rowCount, checked((int)totalBytes));
-                    var dstData = dst.DataBytes.Span;
-                    var dstOffsets = dst.Offsets.Span;
+                    var dstU8 = new Utf8StringSeries(targetName, rowCount, checked((int)totalBytes));
+                    var dstData = dstU8.DataBytes.Span;
+                    var dstOffsets = dstU8.Offsets.Span;
                     int offset = 0;
                     for (int r = 0; r < rowCount; r++)
                     {
                         dstOffsets[r] = offset;
                         int sr = sourceIndices[r];
-                        if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(sr))
+                        if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(sr))
+                        {
+                            var sp = uv.GetSpan(sr);
+                            sp.CopyTo(dstData.Slice(offset));
+                            offset += sp.Length;
+                            dstU8.ValidityMask.SetValid(r);
+                        }
+                        else if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(sr))
                         {
                             var sp = su.GetStringSpan(sr);
                             sp.CopyTo(dstData.Slice(offset));
                             offset += sp.Length;
-                            dst.ValidityMask.SetValid(r);
+                            dstU8.ValidityMask.SetValid(r);
                         }
                         else
                         {
-                            dst.ValidityMask.SetNull(r);
+                            dstU8.ValidityMask.SetNull(r);
                         }
                     }
                     dstOffsets[rowCount] = offset;
-                    return dst;
+                    return dstU8;
                 }
             }
         }

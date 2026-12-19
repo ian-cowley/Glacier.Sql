@@ -608,7 +608,7 @@ namespace Glacier.Sql.Engine
                 }
                 else
                 {
-                    if (RequiresColumnarEval(order.Expression))
+                    if (RequiresColumnarEval(order.Expression, activeTables))
                     {
                         var df = await currentLazy.Collect().ConfigureAwait(false);
                         string helperSort = $"__sort_{i}";

@@ -1,10 +1,12 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Glacier.Polaris;
+using Glacier.Polaris.Compute;
 using Glacier.Polaris.Data;
 using Glacier.Sql.Catalog;
 using Glacier.Sql.Parser;
@@ -13,7 +15,57 @@ namespace Glacier.Sql.Engine
 {
     public partial class QueryPlanner
     {
-        private static bool RequiresColumnarEval(SqlExpression? expr)
+        private static bool MightEvaluateToString(SqlExpression? expr, List<ActiveTableInfo>? activeTables, HashSet<string>? stringAliases = null)
+        {
+            if (expr == null) return false;
+            return expr switch
+            {
+                SqlLiteral { Value: string } => true,
+                SqlColumnRef col when (col.Prefix == null && stringAliases != null && stringAliases.Contains(col.ColumnName)) ||
+                                      (activeTables != null && IsStringColumnRef(col, activeTables)) => true,
+                SqlFunctionCall fn => fn.FunctionName.ToUpperInvariant() is
+                    "LOWER" or "UPPER" or "TRIM" or "LTRIM" or "RTRIM" or
+                    "SUBSTRING" or "REPLACE" or "LEFT" or "RIGHT" or "CONCAT" or "REVERSE",
+                SqlBinaryExpression { Operator: "+" } inner =>
+                    MightEvaluateToString(inner.Left, activeTables, stringAliases) || MightEvaluateToString(inner.Right, activeTables, stringAliases),
+                _ => false
+            };
+        }
+
+        private static bool IsStringColumnRef(SqlColumnRef col, List<ActiveTableInfo> activeTables)
+        {
+            foreach (var t in activeTables)
+            {
+                if (col.Prefix != null &&
+                    !(t.Alias ?? t.Name).Equals(col.Prefix, StringComparison.OrdinalIgnoreCase) &&
+                    !t.Name.Equals(col.Prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                foreach (var c in t.Metadata.Columns)
+                {
+                    bool matches = c.Name.Equals(col.ColumnName, StringComparison.OrdinalIgnoreCase) ||
+                                   (t.PhysicalColumns.TryGetValue(c.Name, out var phys) &&
+                                    phys.Equals(col.ColumnName, StringComparison.OrdinalIgnoreCase));
+                    if (!matches) continue;
+
+                    string dt = c.DataType.ToUpperInvariant();
+                    if (dt.StartsWith("VARCHAR", StringComparison.Ordinal) ||
+                        dt.StartsWith("NVARCHAR", StringComparison.Ordinal) ||
+                        dt.StartsWith("CHAR", StringComparison.Ordinal) ||
+                        dt.StartsWith("NCHAR", StringComparison.Ordinal) ||
+                        dt.StartsWith("TEXT", StringComparison.Ordinal) ||
+                        dt.StartsWith("NTEXT", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool RequiresColumnarEval(SqlExpression? expr, List<ActiveTableInfo>? activeTables = null, HashSet<string>? stringAliases = null)
         {
             if (expr == null) return false;
             return expr switch
@@ -23,19 +75,20 @@ namespace Glacier.Sql.Engine
                 SqlLikeExpression => true,
                 SqlParameterExpression => true,
                 SqlBinaryExpression b => b.Operator == "%" ||
-                                         RequiresColumnarEval(b.Left) ||
-                                         RequiresColumnarEval(b.Right),
-                SqlUnaryExpression u => RequiresColumnarEval(u.Operand),
-                SqlBetweenExpression btw => RequiresColumnarEval(btw.Expression) ||
-                                            RequiresColumnarEval(btw.Low) ||
-                                            RequiresColumnarEval(btw.High),
-                SqlInListExpression inList => RequiresColumnarEval(inList.Left) ||
-                                              inList.List.Any(RequiresColumnarEval),
-                SqlInSubqueryExpression inSub => RequiresColumnarEval(inSub.Left),
+                                         (b.Operator == "+" && (MightEvaluateToString(b.Left, activeTables, stringAliases) || MightEvaluateToString(b.Right, activeTables, stringAliases))) ||
+                                         RequiresColumnarEval(b.Left, activeTables, stringAliases) ||
+                                         RequiresColumnarEval(b.Right, activeTables, stringAliases),
+                SqlUnaryExpression u => RequiresColumnarEval(u.Operand, activeTables, stringAliases),
+                SqlBetweenExpression btw => RequiresColumnarEval(btw.Expression, activeTables, stringAliases) ||
+                                            RequiresColumnarEval(btw.Low, activeTables, stringAliases) ||
+                                            RequiresColumnarEval(btw.High, activeTables, stringAliases),
+                SqlInListExpression inList => RequiresColumnarEval(inList.Left, activeTables, stringAliases) ||
+                                              inList.List.Any(e => RequiresColumnarEval(e, activeTables, stringAliases)),
+                SqlInSubqueryExpression inSub => RequiresColumnarEval(inSub.Left, activeTables, stringAliases),
                 SqlFunctionCall fn => fn.FunctionName.Equals("COALESCE", StringComparison.OrdinalIgnoreCase) ||
                                       fn.FunctionName.Equals("NULLIF", StringComparison.OrdinalIgnoreCase) ||
                                       fn.FunctionName.Equals("IIF", StringComparison.OrdinalIgnoreCase) ||
-                                      fn.Arguments.Any(RequiresColumnarEval),
+                                      fn.Arguments.Any(a => RequiresColumnarEval(a, activeTables, stringAliases)),
                 _ => false
             };
         }
@@ -51,7 +104,7 @@ namespace Glacier.Sql.Engine
             CteScope? cteScope,
             PlanExecutionOptions? options)
         {
-            if (!RequiresColumnarEval(expr))
+            if (!RequiresColumnarEval(expr, activeTables))
             {
                 return (expr, currentLazy);
             }
@@ -95,7 +148,7 @@ namespace Glacier.Sql.Engine
             var meta = _catalog.GetTable(tableName) ?? throw new Exception($"Table '{tableName}' does not exist.");
             var activeTables = new List<ActiveTableInfo> { CreateIdentityActiveTable(tableName, null, meta) };
 
-            if (!RequiresColumnarEval(condition))
+            if (!RequiresColumnarEval(condition, activeTables))
             {
                 var compiled = CompileExpression(condition, activeTables);
                 var matchDf = await CloneDataFrameShallow(df).Lazy().Select(compiled.Alias("__match")).Collect().ConfigureAwait(false);
@@ -111,15 +164,15 @@ namespace Glacier.Sql.Engine
             IReadOnlyList<(string OutputName, SqlExpression? SqlExpr, Expr? PolarisExpr)> projections,
             string tableName)
         {
-            bool anyColumnar = projections.Any(p => p.SqlExpr != null && RequiresColumnarEval(p.SqlExpr));
+            var meta = _catalog.GetTable(tableName) ?? throw new Exception($"Table '{tableName}' does not exist.");
+            var activeTables = new List<ActiveTableInfo> { CreateIdentityActiveTable(tableName, null, meta) };
+            bool anyColumnar = projections.Any(p => p.SqlExpr != null && RequiresColumnarEval(p.SqlExpr, activeTables));
             if (!anyColumnar)
             {
                 var exprs = projections.Select(p => (p.PolarisExpr ?? CompileExpression(p.SqlExpr!, tableName)).Alias(p.OutputName)).ToArray();
                 return await CloneDataFrameShallow(df).Lazy().Select(exprs).Collect().ConfigureAwait(false);
             }
 
-            var meta = _catalog.GetTable(tableName) ?? throw new Exception($"Table '{tableName}' does not exist.");
-            var activeTables = new List<ActiveTableInfo> { CreateIdentityActiveTable(tableName, null, meta) };
             var outCols = new List<ISeries>(projections.Count);
             foreach (var p in projections)
             {
@@ -184,6 +237,19 @@ namespace Glacier.Sql.Engine
                 case SqlLikeExpression lk:
                 {
                     var leftS = EvaluateSqlExpressionOnDataFrame(df, lk.Expression, "__lk_l", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                    if (leftS is Utf8ViewSeries lvLike && lk.Pattern is SqlLiteral litPat)
+                    {
+                        if (litPat.Value == null)
+                        {
+                            var allNull = new BooleanSeries(targetName, lvLike.Length);
+                            allNull.ValidityMask.SetAllNull();
+                            return allNull;
+                        }
+                        if (litPat.Value is string constPat)
+                        {
+                            return EvaluateLikeOnUtf8View(lvLike, constPat, lk.EscapeChar, lk.Negated, targetName);
+                        }
+                    }
                     var patS = EvaluateSqlExpressionOnDataFrame(df, lk.Pattern, "__lk_p", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
                     return EvaluateLikeSeries(leftS, patS, lk.EscapeChar, lk.Negated, targetName);
                 }
@@ -224,9 +290,47 @@ namespace Glacier.Sql.Engine
                     }
                     if (op is "=" or "<>" or "!=" or ">" or "<" or ">=" or "<=")
                     {
+                        string normOp = op == "!=" ? "<>" : op;
+                        if (bin.Right is SqlLiteral rightLit && rightLit.Value is string or null)
+                        {
+                            var lFast = EvaluateSqlExpressionOnDataFrame(df, bin.Left, "__cmp_l", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            if (lFast is Utf8ViewSeries lvFast)
+                            {
+                                if (rightLit.Value == null)
+                                {
+                                    var nullRes = new BooleanSeries(targetName, lvFast.Length);
+                                    nullRes.ValidityMask.SetAllNull();
+                                    return nullRes;
+                                }
+                                var res = StringViewKernels.CompareScalar(lvFast, Encoding.UTF8.GetBytes((string)rightLit.Value), ToFilterOperation(normOp));
+                                res.Rename(targetName);
+                                return res;
+                            }
+                            var rFallback = EvaluateSqlExpressionOnDataFrame(df, bin.Right, "__cmp_r", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            return CompareSeriesValues(lFast, rFallback, normOp, targetName);
+                        }
+                        if (bin.Left is SqlLiteral leftLit && leftLit.Value is string or null)
+                        {
+                            var rFast = EvaluateSqlExpressionOnDataFrame(df, bin.Right, "__cmp_r", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            if (rFast is Utf8ViewSeries rvFast)
+                            {
+                                if (leftLit.Value == null)
+                                {
+                                    var nullRes = new BooleanSeries(targetName, rvFast.Length);
+                                    nullRes.ValidityMask.SetAllNull();
+                                    return nullRes;
+                                }
+                                var res = StringViewKernels.CompareScalar(rvFast, Encoding.UTF8.GetBytes((string)leftLit.Value), FlipFilterOperation(ToFilterOperation(normOp)));
+                                res.Rename(targetName);
+                                return res;
+                            }
+                            var lFallback = EvaluateSqlExpressionOnDataFrame(df, bin.Left, "__cmp_l", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            return CompareSeriesValues(lFallback, rFast, normOp, targetName);
+                        }
+
                         var l = EvaluateSqlExpressionOnDataFrame(df, bin.Left, "__cmp_l", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
                         var r = EvaluateSqlExpressionOnDataFrame(df, bin.Right, "__cmp_r", activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
-                        return CompareSeriesValues(l, r, op == "!=" ? "<>" : op, targetName);
+                        return CompareSeriesValues(l, r, normOp, targetName);
                     }
                     if (op == "AND" || op == "OR")
                     {
@@ -482,35 +586,75 @@ namespace Glacier.Sql.Engine
                 }
                 default:
                 {
+                    bool allView = true;
+                    bool anyValid = false;
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        var rs = rowSources[r];
+                        if (rs != null && rs.ValidityMask.IsValid(r))
+                        {
+                            anyValid = true;
+                            if (rs is not Utf8ViewSeries) { allView = false; break; }
+                        }
+                    }
+
+                    if (anyValid && allView)
+                    {
+                        var dst = new Utf8ViewSeries(targetName, rowCount);
+                        try
+                        {
+                            for (int r = 0; r < rowCount; r++)
+                            {
+                                if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(r))
+                                    uv.Take(dst, r, r);
+                                else
+                                    dst.ValidityMask.SetNull(r);
+                            }
+                            return dst;
+                        }
+                        catch
+                        {
+                            dst.Dispose();
+                            throw;
+                        }
+                    }
+
                     long totalBytes = 0;
                     for (int r = 0; r < rowCount; r++)
                     {
-                        if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(r))
-                        {
+                        if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(r))
+                            totalBytes += uv.GetSpan(r).Length;
+                        else if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(r))
                             totalBytes += su.GetStringSpan(r).Length;
-                        }
                     }
-                    var dst = new Utf8StringSeries(targetName, rowCount, checked((int)totalBytes));
-                    var dstData = dst.DataBytes.Span;
-                    var dstOffsets = dst.Offsets.Span;
+                    var dstU8 = new Utf8StringSeries(targetName, rowCount, checked((int)totalBytes));
+                    var dstData = dstU8.DataBytes.Span;
+                    var dstOffsets = dstU8.Offsets.Span;
                     int offset = 0;
                     for (int r = 0; r < rowCount; r++)
                     {
                         dstOffsets[r] = offset;
-                        if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(r))
+                        if (rowSources[r] is Utf8ViewSeries uv && uv.ValidityMask.IsValid(r))
+                        {
+                            var sp = uv.GetSpan(r);
+                            sp.CopyTo(dstData.Slice(offset));
+                            offset += sp.Length;
+                            dstU8.ValidityMask.SetValid(r);
+                        }
+                        else if (rowSources[r] is Utf8StringSeries su && su.ValidityMask.IsValid(r))
                         {
                             var sp = su.GetStringSpan(r);
                             sp.CopyTo(dstData.Slice(offset));
                             offset += sp.Length;
-                            dst.ValidityMask.SetValid(r);
+                            dstU8.ValidityMask.SetValid(r);
                         }
                         else
                         {
-                            dst.ValidityMask.SetNull(r);
+                            dstU8.ValidityMask.SetNull(r);
                         }
                     }
                     dstOffsets[rowCount] = offset;
-                    return dst;
+                    return dstU8;
                 }
             }
         }
@@ -550,7 +694,7 @@ namespace Glacier.Sql.Engine
                 return CreateAllNullSqlSeries(targetName, targetSqlType, src.Length);
             }
             string current = GetSqlTypeFromSeries(src);
-            if (current == targetSqlType && src is Int32Series or Int64Series or Float64Series or BooleanSeries or TimeSeries or Utf8StringSeries)
+            if (current == targetSqlType && src is Int32Series or Int64Series or Float64Series or BooleanSeries or TimeSeries or Utf8StringSeries or Utf8ViewSeries)
             {
                 return CloneSeriesWithName(src, targetName);
             }
@@ -967,8 +1111,47 @@ namespace Glacier.Sql.Engine
             return dst;
         }
 
+        private static FilterOperation ToFilterOperation(string op) => op switch
+        {
+            "=" => FilterOperation.Equal,
+            "<>" or "!=" => FilterOperation.NotEqual,
+            "<" => FilterOperation.LessThan,
+            "<=" => FilterOperation.LessThanOrEqual,
+            ">" => FilterOperation.GreaterThan,
+            ">=" => FilterOperation.GreaterThanOrEqual,
+            _ => throw new NotSupportedException($"Unsupported comparison operator '{op}'.")
+        };
+
+        private static FilterOperation FlipFilterOperation(FilterOperation op) => op switch
+        {
+            FilterOperation.LessThan => FilterOperation.GreaterThan,
+            FilterOperation.LessThanOrEqual => FilterOperation.GreaterThanOrEqual,
+            FilterOperation.GreaterThan => FilterOperation.LessThan,
+            FilterOperation.GreaterThanOrEqual => FilterOperation.LessThanOrEqual,
+            _ => op
+        };
+
         private static BooleanSeries CompareSeriesValues(ISeries left, ISeries right, string op, string targetName)
         {
+            if (left is Utf8ViewSeries luv && right is Utf8ViewSeries ruv)
+            {
+                var res = StringViewKernels.Compare(luv, ruv, ToFilterOperation(op));
+                res.Rename(targetName);
+                return res;
+            }
+            if (left is Utf8ViewSeries luvMix && right is Utf8StringSeries ru8Mix)
+            {
+                var res = StringViewKernels.CompareMixed(luvMix, ru8Mix, ToFilterOperation(op));
+                res.Rename(targetName);
+                return res;
+            }
+            if (left is Utf8StringSeries lu8Mix && right is Utf8ViewSeries ruvMix)
+            {
+                var res = StringViewKernels.CompareMixed(lu8Mix, ruvMix, ToFilterOperation(op));
+                res.Rename(targetName);
+                return res;
+            }
+
             int len = left.Length;
             var dst = new BooleanSeries(targetName, len);
             for (int i = 0; i < len; i++)
@@ -1091,7 +1274,7 @@ namespace Glacier.Sql.Engine
         private static ISeries EvaluateArithmeticSeries(ISeries left, ISeries right, string op, string targetName)
         {
             int len = left.Length;
-            if (op == "+" && (left is Utf8StringSeries || right is Utf8StringSeries))
+            if (op == "+" && (left is Utf8StringSeries or Utf8ViewSeries || right is Utf8StringSeries or Utf8ViewSeries))
             {
                 var arr = new string[len];
                 var valid = new bool[len];
@@ -1160,6 +1343,207 @@ namespace Glacier.Sql.Engine
                     dst.Memory.Span[i] = op switch { "+" => l + r, "-" => l - r, "*" => l * r, "/" => l / r, _ => throw new NotSupportedException(op) };
                 }
                 return dst;
+            }
+        }
+
+        private static int MinUtf8BytesForPatternChar(char ch) =>
+            ch <= 0x7F ? 1 : (ch <= 0x7FF || char.IsSurrogate(ch) ? 2 : 3);
+
+        private static bool HasUnpairedSurrogate(StringBuilder sb)
+        {
+            for (int i = 0; i < sb.Length; i++)
+            {
+                char ch = sb[i];
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 >= sb.Length || !char.IsLowSurrogate(sb[i + 1])) return true;
+                    i++;
+                }
+                else if (char.IsLowSurrogate(ch))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static BooleanSeries EvaluateLikeOnUtf8View(
+            Utf8ViewSeries left,
+            string pattern,
+            char? escapeChar,
+            bool negated,
+            string targetName)
+        {
+            // Classify pattern once into literal / pure prefix / pure suffix / pure substring / all-wildcard / general
+            bool hasWildcard = false;
+            bool hasUnderscore = false;
+            bool hasLeadingPct = false;
+            bool hasTrailingPct = false;
+            bool hasInteriorPct = false;
+            int minUtf8Bytes = 0;
+
+            var leadPrefixChars = new StringBuilder();
+            bool inLeadPrefix = true;
+            var coreLiteral = new StringBuilder();
+            int phase = 0; // 0=start/leading %, 1=literal core, 2=trailing %
+
+            for (int i = 0; i < pattern.Length; i++)
+            {
+                char ch = pattern[i];
+                if (escapeChar.HasValue && ch == escapeChar.Value && i + 1 < pattern.Length)
+                {
+                    char esc = pattern[++i];
+                    minUtf8Bytes += MinUtf8BytesForPatternChar(esc);
+                    if (inLeadPrefix) leadPrefixChars.Append(esc);
+                    if (phase == 0) phase = 1;
+                    else if (phase == 2) hasInteriorPct = true;
+                    coreLiteral.Append(esc);
+                }
+                else if (ch == '%')
+                {
+                    hasWildcard = true;
+                    inLeadPrefix = false;
+                    if (phase == 0) hasLeadingPct = true;
+                    else if (phase == 1) { phase = 2; hasTrailingPct = true; }
+                }
+                else if (ch == '_')
+                {
+                    hasWildcard = true;
+                    hasUnderscore = true;
+                    inLeadPrefix = false;
+                    minUtf8Bytes += 1;
+                    if (phase == 0) phase = 1;
+                    else if (phase == 2) hasInteriorPct = true;
+                }
+                else
+                {
+                    minUtf8Bytes += MinUtf8BytesForPatternChar(ch);
+                    if (inLeadPrefix) leadPrefixChars.Append(ch);
+                    if (phase == 0) phase = 1;
+                    else if (phase == 2) hasInteriorPct = true;
+                    coreLiteral.Append(ch);
+                }
+            }
+
+            if (!hasUnderscore && !hasInteriorPct && !HasUnpairedSurrogate(coreLiteral))
+            {
+                if (!hasWildcard)
+                {
+                    var exactRes = StringViewKernels.CompareScalar(
+                        left,
+                        Encoding.UTF8.GetBytes(coreLiteral.ToString()),
+                        negated ? FilterOperation.NotEqual : FilterOperation.Equal);
+                    exactRes.Rename(targetName);
+                    return exactRes;
+                }
+
+                if (coreLiteral.Length == 0)
+                {
+                    var allRes = new BooleanSeries(targetName, left.Length);
+                    bool fillVal = !negated;
+                    for (int i = 0; i < left.Length; i++)
+                    {
+                        if (left.ValidityMask.IsNull(i)) allRes.ValidityMask.SetNull(i);
+                        else { allRes.Memory.Span[i] = fillVal; allRes.ValidityMask.SetValid(i); }
+                    }
+                    return allRes;
+                }
+
+                if (!hasLeadingPct && hasTrailingPct)
+                {
+                    var sw = StringViewKernels.StartsWithSeries(left, Encoding.UTF8.GetBytes(coreLiteral.ToString()));
+                    if (negated) NegateInPlacePreservingNulls(sw);
+                    sw.Rename(targetName);
+                    return sw;
+                }
+
+                if (hasLeadingPct && !hasTrailingPct)
+                {
+                    var ew = StringViewKernels.EndsWithSeries(left, Encoding.UTF8.GetBytes(coreLiteral.ToString()));
+                    if (negated) NegateInPlacePreservingNulls(ew);
+                    ew.Rename(targetName);
+                    return ew;
+                }
+
+                if (hasLeadingPct && hasTrailingPct)
+                {
+                    var ct = StringViewKernels.ContainsSeries(left, Encoding.UTF8.GetBytes(coreLiteral.ToString()));
+                    if (negated) NegateInPlacePreservingNulls(ct);
+                    ct.Rename(targetName);
+                    return ct;
+                }
+            }
+
+            // General wildcard / escape pattern: 4-byte inline prefix + minUtf8Bytes short-circuit before UTF-8 decode
+            if (leadPrefixChars.Length > 0 && char.IsHighSurrogate(leadPrefixChars[leadPrefixChars.Length - 1]))
+            {
+                leadPrefixChars.Length--;
+            }
+            byte[] leadUtf8 = leadPrefixChars.Length > 0 && !HasUnpairedSurrogate(leadPrefixChars)
+                ? Encoding.UTF8.GetBytes(leadPrefixChars.ToString())
+                : Array.Empty<byte>();
+            uint leadPrefixWord = StringView16.ReadPrefix(leadUtf8);
+            uint leadMask = leadUtf8.Length >= 4 ? uint.MaxValue : (leadUtf8.Length == 0 ? 0u : ((1u << (leadUtf8.Length * 8)) - 1u));
+
+            int len = left.Length;
+            var dst = new BooleanSeries(targetName, len);
+            var views = left.Views;
+            var mask = left.ValidityMask;
+            var dstSpan = dst.Memory.Span;
+            var dstMask = dst.ValidityMask;
+            var patSpan = pattern.AsSpan();
+            Span<char> stackChars = stackalloc char[256];
+
+            try
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    if (mask.IsNull(i))
+                    {
+                        dstMask.SetNull(i);
+                        continue;
+                    }
+
+                    ref readonly var v = ref views[i];
+                    if (v.Length < minUtf8Bytes || (leadMask != 0u && (v.Prefix & leadMask) != leadPrefixWord))
+                    {
+                        dstSpan[i] = negated;
+                        dstMask.SetValid(i);
+                        continue;
+                    }
+
+                    ReadOnlySpan<byte> utf8Bytes = left.GetSpan(i);
+                    int maxChars = Encoding.UTF8.GetMaxCharCount(utf8Bytes.Length);
+                    char[]? rented = maxChars > stackChars.Length ? ArrayPool<char>.Shared.Rent(maxChars) : null;
+                    Span<char> charBuf = rented != null ? rented : stackChars;
+                    try
+                    {
+                        int charCount = Encoding.UTF8.GetChars(utf8Bytes, charBuf);
+                        bool matched = MatchLikePattern(charBuf.Slice(0, charCount), patSpan, escapeChar);
+                        dstSpan[i] = negated ? !matched : matched;
+                        dstMask.SetValid(i);
+                    }
+                    finally
+                    {
+                        if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                    }
+                }
+                return dst;
+            }
+            catch
+            {
+                dst.Dispose();
+                throw;
+            }
+        }
+
+        private static void NegateInPlacePreservingNulls(BooleanSeries series)
+        {
+            var span = series.Memory.Span;
+            var mask = series.ValidityMask;
+            for (int i = 0; i < series.Length; i++)
+            {
+                if (mask.IsValid(i)) span[i] = !span[i];
             }
         }
 

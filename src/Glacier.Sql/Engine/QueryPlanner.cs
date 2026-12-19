@@ -439,7 +439,7 @@ namespace Glacier.Sql.Engine
                 foreach (var (_, call, tempAlias) in extractedAggs)
                 {
                     SqlFunctionCall evalCall = call;
-                    if (call.Arguments.Count == 1 && RequiresColumnarEval(call.Arguments[0]))
+                    if (call.Arguments.Count == 1 && RequiresColumnarEval(call.Arguments[0], activeTables))
                     {
                         var (rewrittenArg, nextLazy) = await MaterializeColumnarExpressionsAsync(
                             call.Arguments[0], activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
@@ -467,7 +467,7 @@ namespace Glacier.Sql.Engine
                 var preWindowAliasExprMap = new Dictionary<string, Expr>(StringComparer.OrdinalIgnoreCase);
                 foreach (var proj in materializedProjections)
                 {
-                    if (!ContainsWindowExpression(proj.Expression) && !RequiresColumnarEval(proj.Expression))
+                    if (!ContainsWindowExpression(proj.Expression) && !RequiresColumnarEval(proj.Expression, activeTables))
                     {
                         var prePostExpr = CompilePostAggregateExpression(proj.Expression, activeTables, keyToTempAlias, aliasExprMap: null, groupColumnsSet, inserted, deleted, materializedSubqueries);
                         if (proj.Alias != null)
@@ -485,7 +485,7 @@ namespace Glacier.Sql.Engine
                 // HAVING evaluated BEFORE window functions and final projections (supports SELECT aliases)
                 if (materializedHaving != null)
                 {
-                    if (RequiresColumnarEval(materializedHaving))
+                    if (RequiresColumnarEval(materializedHaving, activeTables))
                     {
                         var rewrittenHaving = RewriteAggregatesToTempCols(materializedHaving, keyToTempAlias, activeTables);
                         var (matHaving, nextLazy) = await MaterializeColumnarExpressionsAsync(
@@ -505,7 +505,7 @@ namespace Glacier.Sql.Engine
                 for (int i = 0; i < materializedProjections.Count; i++)
                 {
                     var p = materializedProjections[i];
-                    if (RequiresColumnarEval(p.Expression))
+                    if (RequiresColumnarEval(p.Expression, activeTables))
                     {
                         var rewrittenProj = RewriteAggregatesToTempCols(p.Expression, keyToTempAlias, activeTables);
                         var (matProj, nextLazy) = await MaterializeColumnarExpressionsAsync(
@@ -620,10 +620,15 @@ namespace Glacier.Sql.Engine
                 (currentLazy, materializedProjections, materializedOrderBy) = await MaterializeWindowExpressionsAsync(
                     currentLazy, materializedProjections, materializedOrderBy, activeTables, null, null, inserted, deleted, materializedSubqueries, cteScope, options).ConfigureAwait(false);
 
+                var preRewriteStringAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < materializedProjections.Count; i++)
                 {
                     var p = materializedProjections[i];
-                    if (RequiresColumnarEval(p.Expression))
+                    if (p.Alias != null && MightEvaluateToString(p.Expression, activeTables, preRewriteStringAliases))
+                    {
+                        preRewriteStringAliases.Add(p.Alias);
+                    }
+                    if (RequiresColumnarEval(p.Expression, activeTables))
                     {
                         var (matExpr, nextLazy) = await MaterializeColumnarExpressionsAsync(
                             p.Expression, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
@@ -635,6 +640,8 @@ namespace Glacier.Sql.Engine
                 var projections = new List<Expr>();
                 var aliasExprMap = new Dictionary<string, Expr>(StringComparer.OrdinalIgnoreCase);
                 var aliasDirectColMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var aliasSqlExprMap = new Dictionary<string, SqlExpression>(StringComparer.OrdinalIgnoreCase);
+                var stringAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var projectedPhysicalCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var seenOutputNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -671,7 +678,12 @@ namespace Glacier.Sql.Engine
                         if (proj.Alias != null)
                         {
                             aliasExprMap[proj.Alias] = compiled;
+                            aliasSqlExprMap[proj.Alias] = proj.Expression;
                             seenOutputNames.Add(proj.Alias);
+                            if (preRewriteStringAliases.Contains(proj.Alias) || MightEvaluateToString(proj.Expression, activeTables, stringAliases))
+                            {
+                                stringAliases.Add(proj.Alias);
+                            }
                             compiled = compiled.Alias(proj.Alias);
                             if (proj.Expression is SqlColumnRef cr)
                             {
@@ -696,10 +708,11 @@ namespace Glacier.Sql.Engine
                 // 5b. Non-aggregate HAVING evaluated BEFORE final Select projection
                 if (materializedHaving != null)
                 {
-                    if (RequiresColumnarEval(materializedHaving))
+                    if (RequiresColumnarEval(materializedHaving, activeTables, stringAliases))
                     {
+                        var expandedHaving = ExpandAliasesInExpression(materializedHaving, aliasSqlExprMap);
                         var (matHaving, nextLazy) = await MaterializeColumnarExpressionsAsync(
-                            materializedHaving, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
+                            expandedHaving, activeTables, currentLazy, inserted, deleted, materializedSubqueries, subqueryCounter, cteScope, options).ConfigureAwait(false);
                         currentLazy = nextLazy.Filter(CompileExpression(matHaving, activeTables, false, inserted, deleted, materializedSubqueries));
                     }
                     else
@@ -747,11 +760,12 @@ namespace Glacier.Sql.Engine
                                 sortCols.Add(resolvedCol);
                             }
                         }
-                        else if (RequiresColumnarEval(order.Expression))
+                        else if (RequiresColumnarEval(order.Expression, activeTables, stringAliases))
                         {
+                            var expandedOrder = ExpandAliasesInExpression(order.Expression, aliasSqlExprMap);
                             var df = await currentLazy.Collect().ConfigureAwait(false);
                             string helperSort = $"__sort_{i}";
-                            var sortSeries = EvaluateSqlExpressionOnDataFrame(df, order.Expression, helperSort, activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
+                            var sortSeries = EvaluateSqlExpressionOnDataFrame(df, expandedOrder, helperSort, activeTables, inserted, deleted, materializedSubqueries, cteScope, options);
                             var cols = new List<ISeries>(df.Columns.Count + 1);
                             cols.AddRange(df.Columns);
                             cols.Add(sortSeries);
@@ -790,6 +804,23 @@ namespace Glacier.Sql.Engine
             // 7. Process TOP / LIMIT / OFFSET / FETCH
             return ApplyOffsetAndLimit(currentLazy, select);
         }
+
+        private static SqlExpression ExpandAliasesInExpression(SqlExpression expr, Dictionary<string, SqlExpression> aliasSqlExprMap) => expr switch
+        {
+            SqlColumnRef cr when cr.Prefix == null && aliasSqlExprMap.TryGetValue(cr.ColumnName, out var mapped) => mapped,
+            SqlBinaryExpression b => new SqlBinaryExpression(ExpandAliasesInExpression(b.Left, aliasSqlExprMap), b.Operator, ExpandAliasesInExpression(b.Right, aliasSqlExprMap)),
+            SqlUnaryExpression u => new SqlUnaryExpression(u.Operator, ExpandAliasesInExpression(u.Operand, aliasSqlExprMap)),
+            SqlFunctionCall fn => new SqlFunctionCall(fn.FunctionName, fn.Arguments.Select(a => ExpandAliasesInExpression(a, aliasSqlExprMap)).ToList()),
+            SqlCastExpression cast => new SqlCastExpression(ExpandAliasesInExpression(cast.Expression, aliasSqlExprMap), cast.TargetType, cast.TryCast),
+            SqlLikeExpression lk => new SqlLikeExpression(ExpandAliasesInExpression(lk.Expression, aliasSqlExprMap), ExpandAliasesInExpression(lk.Pattern, aliasSqlExprMap), lk.EscapeChar, lk.Negated),
+            SqlBetweenExpression btw => new SqlBetweenExpression(ExpandAliasesInExpression(btw.Expression, aliasSqlExprMap), ExpandAliasesInExpression(btw.Low, aliasSqlExprMap), ExpandAliasesInExpression(btw.High, aliasSqlExprMap), btw.Negated),
+            SqlInListExpression il => new SqlInListExpression(ExpandAliasesInExpression(il.Left, aliasSqlExprMap), il.List.Select(e => ExpandAliasesInExpression(e, aliasSqlExprMap)).ToList()),
+            SqlCaseExpression c => new SqlCaseExpression(
+                c.InputExpression != null ? ExpandAliasesInExpression(c.InputExpression, aliasSqlExprMap) : null,
+                c.WhenClauses.Select(w => new SqlCaseWhen(ExpandAliasesInExpression(w.Condition, aliasSqlExprMap), ExpandAliasesInExpression(w.Result, aliasSqlExprMap))).ToList(),
+                c.ElseExpression != null ? ExpandAliasesInExpression(c.ElseExpression, aliasSqlExprMap) : null),
+            _ => expr
+        };
 
         private static string GetTableRefLogicalName(SqlTableRef tableRef, TableMetadata resolvedMeta)
         {
@@ -1372,6 +1403,13 @@ namespace Glacier.Sql.Engine
                 ts.Memory.Span.Slice(0, len).CopyTo(dst.Memory.Span);
                 if (ts.ValidityMask.HasNulls) ts.ValidityMask.CopyTo(dst.ValidityMask, 0);
                 return dst;
+            }
+            if (source is Utf8ViewSeries uv)
+            {
+                var cloned = (Utf8ViewSeries)uv.Clone();
+                if (!cloned.Name.Equals(newName, StringComparison.Ordinal))
+                    cloned.Rename(newName);
+                return cloned;
             }
             if (source is Utf8StringSeries u8)
             {

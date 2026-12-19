@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Glacier.Polaris;
+using Glacier.Polaris.Data;
 using Glacier.Sql.Diagnostics;
 using Glacier.Sql.Parser;
 using Glacier.Sql.Storage.BufferPool;
@@ -551,6 +552,155 @@ namespace Glacier.Sql.Catalog
             BufferPool.Invalidate(tableName);
             BufferPool.GetOrLoad(meta);
             return meta;
+        }
+
+        /// <summary>
+        /// Registers an in-memory <see cref="DataFrame"/> as an ephemeral catalog table backed only by the buffer pool
+        /// (no <c>.ipc</c> backing file is written on checkpoint). Replacing an existing persisted table throws <see cref="InvalidOperationException"/>.
+        /// </summary>
+        public TableMetadata RegisterDataFrame(string tableName, DataFrame df, List<ColumnMetadata>? columns = null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
+            ArgumentNullException.ThrowIfNull(df);
+
+            ValidateTableNameAndBackingFile(tableName, backingFile: null);
+
+            List<ColumnMetadata> resolvedCols;
+            if (columns != null)
+            {
+                if (columns.Count != df.Columns.Count)
+                {
+                    throw new ArgumentException(
+                        $"Column metadata count ({columns.Count}) does not match DataFrame column count ({df.Columns.Count}).",
+                        nameof(columns));
+                }
+
+                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                resolvedCols = new List<ColumnMetadata>(columns.Count);
+                for (int i = 0; i < columns.Count; i++)
+                {
+                    var colMeta = columns[i] ?? throw new ArgumentException($"Column metadata at index {i} cannot be null.", nameof(columns));
+                    var series = df.Columns[i];
+                    if (string.IsNullOrWhiteSpace(colMeta.Name))
+                    {
+                        throw new ArgumentException($"Column metadata name at index {i} cannot be empty.", nameof(columns));
+                    }
+                    if (!seenNames.Add(colMeta.Name))
+                    {
+                        throw new ArgumentException($"Duplicate column name '{colMeta.Name}' in column metadata.", nameof(columns));
+                    }
+                    if (!colMeta.Name.Equals(series.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException(
+                            $"Column metadata name '{colMeta.Name}' at index {i} does not match DataFrame column '{series.Name}'.",
+                            nameof(columns));
+                    }
+                    ValidateSeriesMatchesSqlType(series, colMeta.DataType, i);
+                    resolvedCols.Add(colMeta);
+                }
+            }
+            else
+            {
+                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                resolvedCols = new List<ColumnMetadata>(df.Columns.Count);
+                foreach (var c in df.Columns)
+                {
+                    if (!seenNames.Add(c.Name))
+                    {
+                        throw new ArgumentException($"Duplicate column name '{c.Name}' in DataFrame.", nameof(df));
+                    }
+                    resolvedCols.Add(new ColumnMetadata
+                    {
+                        Name = c.Name,
+                        DataType = InferSqlDataTypeFromSeries(c),
+                        IsNullable = true
+                    });
+                }
+            }
+
+            // Clone and construct the buffer entry before publishing metadata so exceptions leave catalog state unchanged.
+            var meta = new TableMetadata
+            {
+                TableId = Guid.NewGuid(),
+                TableName = tableName,
+                Columns = resolvedCols,
+                BackingFile = ""
+            };
+            var clonedDf = Engine.QueryPlanner.CloneDataFrameShallow(df);
+            TableBufferEntry entry;
+            try
+            {
+                entry = new TableBufferEntry(tableName, backingFile: "", clonedDf, tableId: meta.TableId);
+            }
+            catch
+            {
+                clonedDf.Dispose();
+                throw;
+            }
+
+            lock (_catalogLock)
+            {
+                if (_tables.TryGetValue(tableName, out var existing))
+                {
+                    if (!string.IsNullOrEmpty(existing.BackingFile))
+                    {
+                        entry.Dispose();
+                        throw new InvalidOperationException(
+                            $"Cannot replace persisted table '{tableName}' with an in-memory DataFrame.");
+                    }
+                    _tablesById.Remove(existing.TableId);
+                }
+
+                // Swap buffer entry while holding _catalogLock so concurrent readers never observe new metadata with an old entry
+                // and old entry locks are not disposed out from under in-flight readers.
+                BufferPool.AttachEntry(entry);
+                _tables[tableName] = meta;
+                _tablesById[meta.TableId] = meta;
+                InvalidateViewSchemasLocked();
+            }
+
+            return meta;
+        }
+
+        private static string InferSqlDataTypeFromSeries(ISeries series) => series switch
+        {
+            Int32Series => "INT",
+            Int64Series => "BIGINT",
+            Float64Series or Float32Series or DecimalSeries => "FLOAT",
+            BooleanSeries => "BIT",
+            TimeSeries or DateSeries or DatetimeSeries => "DATETIME",
+            _ => "VARCHAR"
+        };
+
+        private static void ValidateSeriesMatchesSqlType(ISeries series, string? declaredType, int index)
+        {
+            if (string.IsNullOrWhiteSpace(declaredType))
+            {
+                throw new ArgumentException($"Column DataType at index {index} ('{series.Name}') cannot be empty.", "columns");
+            }
+            string dt = declaredType.Trim().ToUpperInvariant();
+            bool isCompatible = dt switch
+            {
+                "INT" or "INTEGER" => series is Int32Series,
+                "BIGINT" or "INT64" => series is Int64Series or Int32Series,
+                "FLOAT" or "DOUBLE" or "REAL" => series is Float64Series or Float32Series or DecimalSeries or Int32Series or Int64Series,
+                "BIT" or "BOOLEAN" => series is BooleanSeries,
+                "DATETIME" or "DATE" => series is TimeSeries or DateSeries or DatetimeSeries or Int64Series,
+                _ when dt.StartsWith("VARCHAR", StringComparison.Ordinal) ||
+                       dt.StartsWith("NVARCHAR", StringComparison.Ordinal) ||
+                       dt.StartsWith("CHAR", StringComparison.Ordinal) ||
+                       dt.StartsWith("NCHAR", StringComparison.Ordinal) ||
+                       dt.StartsWith("TEXT", StringComparison.Ordinal) ||
+                       dt.StartsWith("NTEXT", StringComparison.Ordinal) => series is Utf8ViewSeries or Utf8StringSeries or NullSeries,
+                _ => false
+            };
+
+            if (!isCompatible)
+            {
+                throw new ArgumentException(
+                    $"Column '{series.Name}' (index {index}) has series type '{series.GetType().Name}' which is incompatible with declared SQL type '{declaredType}'.",
+                    "columns");
+            }
         }
 
         public void RemoveTable(string tableName)
