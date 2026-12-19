@@ -696,6 +696,13 @@ namespace Glacier.Sql.Engine
             }
 
             int len = indices.Length;
+            if (src is Utf8ViewSeries uv)
+            {
+                var dst = uv.TakeView(indices);
+                if (!dst.Name.Equals(targetName, StringComparison.Ordinal))
+                    dst.Rename(targetName);
+                return dst;
+            }
             if (src is Utf8StringSeries u8)
             {
                 long totalBytes = 0;

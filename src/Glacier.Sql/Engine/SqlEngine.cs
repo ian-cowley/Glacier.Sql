@@ -343,6 +343,8 @@ namespace Glacier.Sql.Engine
 
         public void Checkpoint() => _catalog.Checkpoint();
         public Task CheckpointAsync() => Task.Run(() => _catalog.Checkpoint());
+        public TableMetadata RegisterDataFrame(string tableName, DataFrame df, List<ColumnMetadata>? columns = null)
+            => _catalog.RegisterDataFrame(tableName, df, columns);
 
         public PreparedSqlStatement Prepare(string sqlText)
         {

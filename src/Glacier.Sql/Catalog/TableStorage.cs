@@ -120,7 +120,12 @@ namespace Glacier.Sql.Catalog
             var takenCols = new List<ISeries>(source.Columns.Count);
             foreach (var col in source.Columns)
             {
-                if (col is Utf8StringSeries u8)
+                if (col is Utf8ViewSeries uv)
+                {
+                    var target = uv.TakeView(indices);
+                    takenCols.Add(target);
+                }
+                else if (col is Utf8StringSeries u8)
                 {
                     long totalBytes = 0;
                     for (int i = 0; i < indices.Length; i++)
@@ -258,6 +263,56 @@ namespace Glacier.Sql.Catalog
                         }
                     }
                     resultCols.Add(dst);
+                }
+                else if ((srcCol is Utf8ViewSeries || updCol is Utf8ViewSeries) &&
+                         (srcCol is Utf8StringSeries or Utf8ViewSeries) &&
+                         (updCol is Utf8StringSeries or Utf8ViewSeries))
+                {
+                    var dst = new Utf8ViewSeries(srcCol.Name, totalRows);
+                    Utf8ViewSeries? srcView = srcCol as Utf8ViewSeries;
+                    Utf8ViewSeries? updView = updCol as Utf8ViewSeries;
+                    Utf8ViewSeries? tmpSrc = null;
+                    Utf8ViewSeries? tmpUpd = null;
+                    try
+                    {
+                        if (srcView == null)
+                        {
+                            tmpSrc = Utf8ViewSeries.FromUtf8Series((Utf8StringSeries)srcCol);
+                            srcView = tmpSrc;
+                        }
+                        if (updView == null)
+                        {
+                            tmpUpd = Utf8ViewSeries.FromUtf8Series((Utf8StringSeries)updCol);
+                            updView = tmpUpd;
+                        }
+
+                        var dstMask = dst.ValidityMask;
+                        for (int r = 0; r < totalRows; r++)
+                        {
+                            int k = rowToUpdateIdx[r];
+                            if (k >= 0)
+                            {
+                                if (updView.ValidityMask.IsNull(k)) dstMask.SetNull(r);
+                                else updView.Take(dst, k, r);
+                            }
+                            else
+                            {
+                                if (srcView.ValidityMask.IsNull(r)) dstMask.SetNull(r);
+                                else srcView.Take(dst, r, r);
+                            }
+                        }
+                        resultCols.Add(dst);
+                    }
+                    catch
+                    {
+                        dst.Dispose();
+                        throw;
+                    }
+                    finally
+                    {
+                        tmpSrc?.Dispose();
+                        tmpUpd?.Dispose();
+                    }
                 }
                 else if (srcCol is Utf8StringSeries su8 && updCol is Utf8StringSeries uu8)
                 {
